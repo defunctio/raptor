@@ -1,0 +1,124 @@
+# Disposable VMs for delegated agents
+
+Each tool-enabled Claude Code job launched by RAPTOR gets a fresh Linux kernel,
+a private home and a RAM filesystem. The host starts QEMU once, exchanges a
+versioned handshake, copies the approved inputs and authorises a single job.
+On completion, interruption, failure or timeout it kills and reaps QEMU.
+A missing image, unavailable accelerator or bad handshake prevents execution.
+There is no host-agent fallback.
+
+This covers the shared skill runner, per-finding reviewers and build flag
+adviser. A user driving an interactive CLI controls that CLI's own subagents.
+Tool-free model calls and [other subprocess sandboxes](sandbox.md) retain
+their existing policies. Host sandbox profile switches cannot disable or
+relax the VM requirement.
+
+## Install
+
+1. Use a trusted RAPTOR checkout and a trusted local Docker Buildx builder
+   with Linux containers. Docker assembles the image and can be stopped
+   afterwards. The builder reads selected files from the current Git commit,
+   installs Debian packages and the locked Python dependencies, and includes
+   the project's skills and helpers under `/opt/raptor`.
+2. Install a current system QEMU. Linux needs read/write access to
+   `/dev/kvm`. On macOS, use a QEMU build signed for Apple's Hypervisor
+   Framework (HVF). The host and Linux guest must have the same architecture.
+   RAPTOR searches `/usr/bin`, `/usr/local/bin` and `/opt/homebrew/bin` for
+   `qemu-system-x86_64` or `qemu-system-aarch64`. On Debian the packages
+   are `qemu-system-x86` and `qemu-system-arm`. Homebrew supplies `qemu`.
+3. Obtain and verify the standalone **Linux** Claude Code executable for
+   x86-64 or arm64 from your approved distribution. Supply the executable
+   alone, without a settings directory, tokens, wrappers or a macOS binary.
+   Keep both the build cache and the resulting image private. The image
+   contains a copy of the supplied executable.
+4. From the trusted checkout, choose a new directory outside any target
+   or run tree. The builder refuses to replace an existing directory.
+
+```sh
+vm/agent/build /absolute/path/to/linux-claude "$HOME/.config/raptor/agent-vm"
+```
+
+For upgrades, build into a fresh directory and set `RAPTOR_CC_VM_DIR` to its
+absolute path. Rebuild after updating the CLI, guest protocol, RAPTOR helpers
+or guest dependencies. The kernel (`vmlinuz`) and initramfs
+(`initramfs.cpio.gz`) must be ordinary single-link files. The image directory,
+files and ancestors must be owned by the user or root and protected against
+group and other writes. A root-owned sticky parent such as `/tmp` is allowed.
+Never use images, kernels or hypervisors supplied by a target. The VM protects
+the host from the agent. The image and hypervisor remain trusted components.
+
+## Credentials and egress
+
+The guest has only loopback. It cannot mount the host, use host DNS, open a
+host-selected port directly or access the operator's CLI login files. A
+virtio serial channel carries framed input, output and connections to one
+host-selected Unix socket. The VM's loopback listener is private to that job.
+
+- With a configured RAPTOR dispatcher, the default is
+  `RAPTOR_CC_CREDENTIAL_MODE=proxy`. The child receives a short-lived,
+  budgeted token and can reach only the dispatcher child socket. Provider
+  credentials and the token-management socket stay on the host. RAPTOR
+  reads spend and requests revocation when the job ends. An unavailable
+  child route or failed mint blocks that job. Proxy mode supports the
+  Anthropic API and Bedrock routes.
+- Without a dispatcher the default is `env`. A small explicit allowlist
+  passes provider settings and authorisation to the guest. Use a dedicated,
+  limited credential such as an Anthropic API key or a CLI OAuth token.
+  **Guest processes can read any credential passed in this mode.** The
+  egress proxy enforces the provider hostname policy on port 443, even in
+  audit mode. Configure approved gateways in
+  `~/.config/raptor/cc-dispatch-proxy-hosts.json`. Guest dispatch skips
+  host CLI calibration. Providers that require local profiles, keychain
+  access or other host files need a compatible credential route.
+
+Both modes can send prompt and source data to the approved provider.
+VM isolation cannot prevent prompt injection, disclosure to that provider
+or malicious content in results. Review the selected inputs and treat
+all returned text and reports as untrusted.
+
+## Data and limits
+
+- The guest runs the CLI as UID 1000 with no supplementary groups and
+  `no_new_privs`. Each job gets 2 virtual CPUs and 3 GiB of RAM. Budget
+  memory for concurrent jobs. The call timeout includes startup and transfer.
+- A read-only snapshot preserves absolute paths for the target and declared
+  context directories. The host skips links, special files, other devices,
+  common credential and settings directories, VCS metadata and `.env*`.
+  This filter cannot identify secrets embedded in arbitrary source files.
+  Keep private material outside all submitted trees. Paths colliding with
+  guest system directories are refused. Empty directories may be absent.
+- Snapshot limits are 512 MiB total, 32 MiB per file, 150,000 entries and
+  64 directory levels. Job metadata and prompts share an 8 MiB limit.
+  Stdout and stderr each have a 16 MiB cap. At most 32 proxy streams can
+  be open at once. Host-side limits apply even to a compromised guest.
+- Read-only jobs get ephemeral scratch space. Only a skill job can return
+  new report files from its run directory after a successful exit. Accepted
+  suffixes are `.json`, `.jsonl`, `.md`, `.txt` and `.csv`. The host accepts
+  at most 4,096 files and 64 MiB total with a 32 MiB per-file cap. It rejects
+  hidden or unsafe paths, writes into existing subdirectories, overwrites
+  and reserved evidence names. File modes are assigned by the host.
+  The parent owns the run lifecycle, proxy evidence and credential ledger.
+- Host syscall audit tools cannot trace the guest CLI. The host observes
+  proxy events, exit status, captured streams and declared reports.
+
+## Offline acceptance check
+
+Build the separate probe image to exercise a real boot, read restrictions,
+a local echo service, a denied proxy request and timeout cleanup. This
+uses a synthetic executable with a distinct handshake. It makes no model
+requests. Production refuses a probe image.
+
+```sh
+vm/agent/build --probe "$HOME/.config/raptor/agent-vm-probe"
+AGENT_VM_TEST_IMAGE="$HOME/.config/raptor/agent-vm-probe" \
+  uv run pytest -m integration core/sandbox/tests/test_agent_vm_native.py
+```
+
+With no hardware acceleration, set `AGENT_VM_TEST_ACCEL=tcg` **for the
+test command only**. Software emulation is slower. The production launcher
+only selects KVM or HVF. The fast admission, transport and publication
+tests run without an installed image or hypervisor.
+
+```sh
+uv run pytest core/sandbox/tests/test_agent_vm*.py
+```

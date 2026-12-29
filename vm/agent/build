@@ -1,0 +1,50 @@
+#!/bin/sh
+# Build from a trusted RAPTOR checkout. Never give Docker the worktree,
+# the operator's home directory, or the directory containing their CLI.
+set -eu
+umask 077
+if [ "$#" -ne 2 ]; then
+    echo "usage: vm/agent/build /absolute/path/to/linux-claude|--probe /new/image/directory" >&2
+    exit 2
+fi
+case "$1" in
+    --probe) ;;
+    /*) test -f "$1" || { echo "Missing Linux CLI" >&2; exit 2; } ;;
+    *) echo "Use an absolute path to a standalone Linux CLI" >&2; exit 2 ;;
+esac
+case "$2" in
+    /*) ;;
+    *) echo "Use an absolute image directory" >&2; exit 2 ;;
+esac
+if [ -e "$2" ] || [ -L "$2" ]; then
+    echo "Choose a new image directory" >&2
+    exit 2
+fi
+case "$(uname -m)" in
+    x86_64) platform=linux/amd64 ;;
+    arm64|aarch64) platform=linux/arm64 ;;
+    *) echo "Unsupported VM architecture" >&2; exit 2 ;;
+esac
+cd "$(dirname "$0")/../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/context"
+git archive --format=tar --output="$tmp/src.tar" HEAD -- \
+    vm/agent core packages libexec .claude/skills pyproject.toml uv.lock \
+    ':(exclude)**/tests/**' ':(exclude)**/fixtures/**' ':(exclude)packages/sca/data/**'
+tar -xf "$tmp/src.tar" -C "$tmp/context"
+if [ "$1" = --probe ]; then
+    cp "$tmp/context/vm/agent/probe" "$tmp/context/claude"
+else
+    cp -L "$1" "$tmp/context/claude"
+fi
+docker buildx build --platform "$platform" -f "$tmp/context/vm/agent/Dockerfile" \
+    --output "type=local,dest=$tmp/image" "$tmp/context"
+mkdir -p "$(dirname "$2")"
+mkdir "$2"
+for file in vmlinuz initramfs.cpio.gz; do
+    install -m 600 "$tmp/image/$file" "$2/$file"
+done
+if [ "$1" = --probe ]; then
+    touch "$2/probe-only"
+fi

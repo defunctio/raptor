@@ -1,0 +1,252 @@
+"""Admission, handoff, wire limits and teardown without a host hypervisor."""
+
+import json
+import os
+import socket
+import subprocess
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from core.config import agent_vm as config
+from core.sandbox import SandboxSetupError
+from core.sandbox.agent_vm import protocol as wire
+from core.sandbox.agent_vm import runner
+from core.testing.proxy_scope import isolated_proxy_scope
+
+
+@pytest.fixture
+def image(tmp_path, monkeypatch):
+    # Some runners map the system root to an overflow UID or provision
+    # group-writable workspaces. Model trusted system ancestors, retaining
+    # real file types, ownership and mode checks inside our private tree.
+    class ImagePath(Path):
+        def stat(self, *, follow_symlinks=True):
+            if not self.is_relative_to(tmp_path):
+                return SimpleNamespace(st_mode=0o40755, st_uid=0)
+            return super().stat(follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(config, "Path", ImagePath)
+    directory = tmp_path / "image"
+    directory.mkdir(mode=0o700)
+    for name in ("vmlinuz", "initramfs.cpio.gz"):
+        path = directory / name
+        path.write_bytes(b"fixture")
+        path.chmod(0o600)
+    monkeypatch.setenv("RAPTOR_CC_VM_DIR", str(directory))
+    qemu = tmp_path / "qemu"
+    qemu.touch()
+    monkeypatch.setattr(config, "shutil", SimpleNamespace(which=lambda exe, path: str(qemu)))
+    monkeypatch.setattr(config, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(config, "platform", SimpleNamespace(machine=lambda: "arm64"))
+    return directory
+
+
+def test_hardware_acceleration_only(image, monkeypatch):
+    mac = config.AgentVM.discover()
+    assert (mac.machine, mac.accelerator) == ("virt", "hvf")
+    monkeypatch.setattr(config.sys, "platform", "linux")
+    monkeypatch.setattr(config.platform, "machine", lambda: "x86_64")
+    access = os.access
+    monkeypatch.setattr(config, "os", SimpleNamespace(
+        **{**vars(os), "access": lambda p, m: p != "/dev/kvm" and access(p, m)},
+    ))
+    assert not runner.check_agent_vm_available()
+    with pytest.raises(SandboxSetupError, match="kvm"):
+        runner._runtime()
+    monkeypatch.setattr(config.os, "access", lambda p, m: p == "/dev/kvm" or access(p, m))
+    linux = config.AgentVM.discover()
+    assert (linux.machine, linux.accelerator) == ("q35", "kvm")
+    monkeypatch.setattr(config.sys, "platform", "unsupported")
+    assert not runner.check_agent_vm_available()
+
+
+@pytest.mark.parametrize("unsafe", ["permissions", "link", "missing", "relative", "probe", "parent", "no-qemu"])
+def test_unsafe_or_unavailable_image_prevents_launch(image, unsafe, monkeypatch):
+    if unsafe == "permissions":
+        (image / "initramfs.cpio.gz").chmod(0o666)
+    elif unsafe == "link":
+        (image / "vmlinuz").rename(image / "real")
+        (image / "vmlinuz").symlink_to("real")
+    elif unsafe == "missing":
+        (image / "vmlinuz").unlink()
+    elif unsafe == "relative":
+        monkeypatch.setenv("RAPTOR_CC_VM_DIR", "image")
+    elif unsafe == "probe":
+        (image / "probe-only").touch()
+    elif unsafe == "parent":
+        image.parent.chmod(0o777)
+    else:
+        monkeypatch.setattr(config.shutil, "which", lambda exe, path: None)
+    assert not runner.check_agent_vm_available()
+    forbidden = Mock(side_effect=AssertionError("must not launch"))
+    monkeypatch.setattr(runner, "_boot", forbidden)
+    with pytest.raises(SandboxSetupError):
+        runner.run_agent_vm([wire.AGENT], target=image, env={}, prompt="private",
+                            timeout=1, proxy_hosts=["example.invalid"], caller_label="test")
+    forbidden.assert_not_called()
+
+
+def test_no_host_agent_or_unsafe_launch_arguments(image):
+    for cmd, timeout in [([], 10), (["/usr/bin/claude"], 10), ([wire.AGENT], 0),
+                         ([wire.AGENT], float("nan")), ([wire.AGENT], float("inf"))]:
+        with pytest.raises(SandboxSetupError):
+            runner.run_agent_vm(cmd, target=image, timeout=timeout, prompt="",
+                                env={}, caller_label="test", proxy_hosts=[])
+
+
+def test_vm_process_is_closed_on_interrupt_without_inheriting_host(image, monkeypatch):
+    vm = config.AgentVM.discover()
+    spawn = Mock()
+    monkeypatch.setattr(runner, "subprocess", SimpleNamespace(Popen=spawn, DEVNULL=subprocess.DEVNULL))
+    with pytest.raises(KeyboardInterrupt), runner._boot(vm) as sock:
+        assert sock.fileno() >= 0
+        raise KeyboardInterrupt
+    args, kwargs = spawn.call_args
+    cmd, = args
+    assert cmd[0] == str(vm.qemu)
+    assert "-nodefaults" in cmd and "-no-user-config" in cmd
+    for name in ("-nic", "-monitor", "-display", "-serial"):
+        assert cmd[cmd.index(name) + 1] == "none"
+    assert not {"-net", "-netdev", "-drive", "-virtfs", "-fsdev", "-qmp"}.intersection(cmd)
+    assert kwargs["cwd"] == "/" and kwargs["close_fds"] and kwargs["start_new_session"]
+    assert set(kwargs["env"]) == {"PATH", "HOME", "LANG"}
+    assert kwargs["stdin"] == kwargs["stdout"]
+    spawn.return_value.kill.assert_called_once()
+    spawn.return_value.wait.assert_called_once()
+    assert sock.fileno() == -1
+
+
+@pytest.fixture
+def machine(image, tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "file").write_text("contents")
+    output = tmp_path / "out"
+    output.mkdir()
+    state = SimpleNamespace(received=[], stopped=False, output=output, target=source)
+
+    @contextmanager
+    def boot(vm):
+        host, guest = socket.socketpair()
+        with host, guest:
+            guest.sendall(state.reply)
+            try:
+                yield host
+            finally:
+                host.shutdown(socket.SHUT_WR)
+                guest.settimeout(1)
+                data = bytearray()
+                while block := guest.recv(65536):
+                    data.extend(block)
+                while data:
+                    tag, channel, length = wire.HEADER.unpack_from(data)
+                    assert not channel
+                    end = wire.HEADER.size + length
+                    state.received.append((tag, bytes(data[wire.HEADER.size:end])))
+                    del data[:end]
+                state.stopped = True
+
+    @contextmanager
+    def route(*args):
+        yield "unused"
+
+    def run(reply, **kwargs):
+        state.reply = reply
+        return runner.run_agent_vm(
+            [wire.AGENT, "-p"], target=source, env={"USER": "test"}, prompt="user 🦖",
+            system_prompt="instructions", timeout=kwargs.pop("timeout", 3),
+            proxy_hosts=["example.invalid"], caller_label="test", output=output, **kwargs,
+        )
+
+    state.run = run
+    monkeypatch.setattr(runner, "_boot", boot)
+    monkeypatch.setattr(runner, "_route", route)
+    return state
+
+
+_READY = wire.frame(b"V", wire.VERSION) + wire.frame(b"A")
+_DONE = wire.frame(b"R", bytes(4))
+
+
+def test_handshake_and_captured_streams(machine):
+    reply = _READY + wire.frame(b"1", b"\xff") + wire.frame(b"2", b"message")
+    reply += wire.frame(b"F", b"report.md") + wire.frame(b"B", b"ok") + wire.frame(b"B") + _DONE
+    proc = machine.run(reply, recheck=lambda: False)
+    assert machine.stopped and proc.returncode == 0
+    assert proc.stdout == "\ufffd" and proc.stderr == "message"
+    assert proc.sandbox_info["backend"] == "vm"
+    assert (machine.output / "report.md").read_bytes() == b"ok"
+    assert [tag for tag, data in machine.received] == [b"J", b"F", b"B", b"F", b"G"]
+    job = json.loads(machine.received[0][1])
+    assert job["args"] == ["-p"] and job["prompt"] == "user 🦖"
+    assert job["system_prompt"] == "instructions"
+    assert job["roots"] == [str(machine.target), str(machine.output)]
+
+
+def test_wrong_handshake_gets_no_job(machine):
+    with pytest.raises(SandboxSetupError, match="handshake"):
+        machine.run(wire.frame(b"V", wire.PROBE_VERSION))
+    assert machine.stopped and not machine.received
+
+
+def test_recheck_prevents_launch_after_snapshot(machine):
+    with pytest.raises(SandboxSetupError, match="target changed"):
+        machine.run(_READY, recheck=lambda: True)
+    assert machine.stopped
+    assert machine.received[-1] == (b"F", b"")
+    assert not any(tag == b"G" for tag, _ in machine.received)
+
+
+@pytest.mark.parametrize("reply", [
+    wire.frame(b"X"), wire.frame(b"O", b"destination", 1), wire.frame(b"D", b"", 1),
+    wire.HEADER.pack(b"1", 0, wire.CHUNK + 1), wire.frame(b"F", b"../host.json"),
+    wire.frame(b"F", b"file.md") + _DONE,
+])
+def test_bad_response_after_commit_is_not_a_retryable_setup_error(machine, reply):
+    with pytest.raises(OSError, match="execution or report transfer failed"):
+        machine.run(_READY + reply)
+    assert machine.stopped and machine.received[-1] == (b"G", b"")
+    assert not list(machine.output.iterdir())
+
+
+def test_timeout_preserves_partial_capture_and_tears_down(machine):
+    with pytest.raises(subprocess.TimeoutExpired) as failure:
+        machine.run(_READY + wire.frame(b"2", b"partial"), timeout=0.1)
+    assert machine.stopped and failure.value.stderr == b"partial"
+
+
+def test_only_child_socket_or_per_job_enforced_proxy(short_sock_dir, hermetic_invalid_dns):
+    for path in (short_sock_dir / "llm.sock", short_sock_dir / "llm-child.sock"):
+        path.touch()
+        with pytest.raises(SandboxSetupError), runner._route([], path, "test", []):
+            pytest.fail("accepted non-socket")
+    with pytest.raises(SandboxSetupError), runner._route([], None, "test", []):
+        pytest.fail("accepted empty allowlist")
+    events = []
+    with isolated_proxy_scope():
+        from core.sandbox.proxy import get_proxy
+        # An unrelated, broader route must not widen this guest's policy.
+        get_proxy(["denied.invalid"])
+        with runner._route(["allowed.invalid"], None, "test", events) as path:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(5)
+                client.connect(path)
+                client.sendall(b"CONNECT denied.invalid:443 HTTP/1.1\r\nHost: denied.invalid:443\r\n\r\n")
+                assert b" 403 " in client.recv(4096)
+        assert not Path(path).parent.exists()
+    assert any(e["result"] == "denied_host" for e in events)
+
+
+def test_protocol_rejects_backlog_and_expired_deadline(monkeypatch):
+    with pytest.raises(TimeoutError):
+        wire.remaining(time.monotonic() - 1)
+    monkeypatch.setattr(wire, "MAX_PENDING", 1)
+    a, b = socket.socketpair()
+    with a, b:
+        with pytest.raises(wire.ProtocolError, match="backlog"):
+            wire._Link(a.fileno(), Mock()).send(b"large")

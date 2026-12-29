@@ -1,0 +1,134 @@
+"""Offline boot tests for the explicit --probe image. See docs/agent-vm.md."""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from core.config.agent_vm import AgentVM
+from core.sandbox.agent_vm import protocol as wire
+from core.sandbox.agent_vm import runner
+from core.testing.proxy_scope import isolated_proxy_scope
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def guest(monkeypatch, tmp_path):
+    location = os.environ.get("AGENT_VM_TEST_IMAGE")
+    if not location:
+        pytest.skip("Set AGENT_VM_TEST_IMAGE to a vm/agent/build --probe image")
+    image = Path(location).resolve(strict=True)
+    assert (image / "probe-only").is_file()
+    arch = os.environ.get("AGENT_VM_TEST_ARCH", platform.machine())
+    arch = "aarch64" if arch == "arm64" else arch
+    assert arch in ("x86_64", "aarch64")
+    qemu = os.environ.get("AGENT_VM_TEST_QEMU") or shutil.which(f"qemu-system-{arch}")
+    assert qemu
+    accel = os.environ.get("AGENT_VM_TEST_ACCEL", "hvf" if sys.platform == "darwin" else "kvm")
+    assert accel in ("hvf", "kvm", "tcg")
+    vm = AgentVM(
+        Path(qemu).resolve(strict=True), image / "vmlinuz", image / "initramfs.cpio.gz",
+        "virt" if arch == "aarch64" else "q35", accel,
+    )
+    monkeypatch.setattr(runner, "_runtime", lambda: vm)
+    # Different handshakes prevent the probe from being used in production
+    # and prevent this test from launching the real CLI.
+    monkeypatch.setattr(wire, "VERSION", wire.PROBE_VERSION)
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "source.txt").write_text("source 🦖")
+    outside = tmp_path / "host-only"
+    outside.write_text("private")
+    (target / "link").symlink_to(outside)
+    (target / ".env").write_text("private")
+
+    def run(message, **kwargs):
+        request = {
+            "message": message, "target": str(target),
+            "private": [str(outside), str(target / "link"), str(target / ".env")],
+            "hang": kwargs.pop("hang", False),
+        }
+        return runner.run_agent_vm(
+            [wire.AGENT, "--system-prompt-file", wire.PROMPT],
+            prompt=json.dumps(request), system_prompt="system 🦖", env={},
+            target=target, proxy_hosts=["allowed.invalid"],
+            caller_label="test-guest", timeout=kwargs.pop("timeout", 120), **kwargs,
+        )
+
+    yield run
+    assert (target / "source.txt").read_text() == "source 🦖"
+    assert outside.read_text() == "private"
+
+
+def test_guest_with_child_route(guest, tmp_path, short_sock_dir):
+    path = short_sock_dir / "llm-child.sock"
+    output = tmp_path / "out"
+    output.mkdir()
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(path))
+        server.listen()
+        server.settimeout(120)
+
+        def reply():
+            client, _ = server.accept()
+            with client:
+                client.settimeout(5)
+                assert client.recv(4, socket.MSG_WAITALL) == b"ping"
+                client.sendall(b"pong")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(reply)
+            try:
+                proc = guest("ping", dispatcher=path, output=output)
+                future.result()
+            finally:
+                # Also release accept() if the machine refused to boot.
+                if not future.done():
+                    with socket.socket(socket.AF_UNIX) as wake:
+                        wake.connect(str(path))
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stderr == "probe stderr\n"
+    assert json.loads(proc.stdout) == {
+        "uid": 1000, "groups": [], "interfaces": ["lo"], "home": "/home/agent",
+        "source": "source 🦖", "system": "system 🦖", "can_write": False,
+        "private": [], "port": False, "cwd": str(output), "reply": "pong",
+    }
+    assert list(output.iterdir()) == [output / "report.md"]
+    assert (output / "report.md").read_text() == "guest report"
+
+
+def test_guest_with_denied_connect(guest, hermetic_invalid_dns):
+    with isolated_proxy_scope():
+        proc = guest("CONNECT denied.invalid:443 HTTP/1.1\r\nHost: denied.invalid:443\r\n\r\n")
+    assert proc.returncode == 0, proc.stderr
+    checks = json.loads(proc.stdout)
+    assert " 403 " in checks["reply"]
+    assert checks["cwd"] == "/run/work"
+    assert any(e["result"] == "denied_host" for e in proc.sandbox_info["proxy_events"])
+
+
+def test_timeout_reaps_machine(guest, monkeypatch):
+    launched = []
+    popen = subprocess.Popen
+
+    def record(*args, **kwargs):
+        proc = popen(*args, **kwargs)
+        if "-nic" in args[0]:
+            launched.append(proc)
+        return proc
+
+    monkeypatch.setattr(runner.subprocess, "Popen", record)
+    with isolated_proxy_scope(), pytest.raises(subprocess.TimeoutExpired) as exc:
+        guest("", hang=True, timeout=75)
+    assert exc.value.stderr == b"probe stderr\n"
+    assert len(launched) == 1 and launched[0].returncode is not None

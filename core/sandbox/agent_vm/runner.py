@@ -1,0 +1,204 @@
+"""Host side of a one-shot agent VM, independent of the host process sandbox."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import shutil
+import socket
+import subprocess
+import time
+from collections.abc import Callable, Iterator, Sequence
+from pathlib import Path
+
+from core.config.agent_vm import AgentVM
+from core.sandbox.errors import SandboxSetupError
+from core.source.streams import owned_fd
+
+from . import protocol as wire
+from .transfer import Result, open_root, snapshot
+
+_SETUP = "See docs/agent-vm.md for guest installation and host requirements."
+
+
+def _runtime() -> AgentVM:
+    try:
+        return AgentVM.discover()
+    except OSError as exc:
+        raise SandboxSetupError("Missing or unreadable agent VM image", _SETUP) from exc
+    except ValueError as exc:
+        raise SandboxSetupError(str(exc), _SETUP) from exc
+
+
+def check_agent_vm_available() -> bool:
+    """Cheap admission check. The launch handshake is mandatory even on success."""
+    try:
+        _runtime()
+    except SandboxSetupError:
+        return False
+    return True
+
+
+def _command(vm: AgentVM) -> list[str]:
+    # No default devices, disks, virtfs, NIC, QMP, interactive monitor or
+    # inherited user configuration. No guest-controlled value goes on argv.
+    return [
+        str(vm.qemu), "-no-user-config", "-nodefaults", "-no-reboot",
+        "-machine", f"{vm.machine},dump-guest-core=off", "-accel", vm.accelerator,
+        "-cpu", "max" if vm.accelerator == "tcg" else "host",
+        "-m", "3072", "-smp", "2",
+        "-display", "none", "-monitor", "none", "-serial", "none", "-nic", "none",
+        "-kernel", str(vm.kernel), "-initrd", str(vm.initrd),
+        "-append", "quiet panic=1 rdinit=/init",
+        "-device", "virtio-serial-pci",
+        "-chardev", "stdio,id=agent,signal=off",
+        "-device", "virtserialport,chardev=agent,name=raptor",
+    ]
+
+
+@contextlib.contextmanager
+def _boot(vm: AgentVM) -> Iterator[socket.socket]:
+    """Own the VM through every exit, including partial setup and interrupts."""
+    host, child = socket.socketpair()
+    with host, child:
+        proc = subprocess.Popen(
+            _command(vm), cwd="/", close_fds=True, start_new_session=True,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LANG": "C"},
+            stdin=child.fileno(), stdout=child.fileno(), stderr=subprocess.DEVNULL,
+        )
+        try:
+            child.close()
+            yield host
+        finally:
+            # Nothing in this job, including a daemonised descendant in the
+            # guest, can survive destruction of its sole machine.
+            try:
+                proc.kill()
+            finally:
+                proc.wait()
+
+
+@contextlib.contextmanager
+def _route(
+    hosts: Sequence[str], dispatcher: Path | None, label: str, events: list[dict],
+) -> Iterator[str]:
+    """Provide the relay a single fixed destination, never a guest-selected one."""
+    if dispatcher is not None:
+        if dispatcher.name != "llm-child.sock" or dispatcher.is_symlink() or not dispatcher.is_socket():
+            raise SandboxSetupError("Agent VM requires the dispatcher child socket")
+        yield str(dispatcher)
+        return
+
+    from core.sandbox.proxy import get_proxy, lane_socket_path, make_lane_dir
+
+    if not hosts:
+        raise SandboxSetupError("An agent VM requires a provider allowlist")
+    proxy = get_proxy(hosts)
+    with contextlib.ExitStack() as cleanup:
+        directory = make_lane_dir()
+        cleanup.callback(shutil.rmtree, directory, ignore_errors=True)
+        path = lane_socket_path(directory)
+        proxy.bind_unix(path, label=label, allowed_hosts=hosts, allowed_ports=[443])
+        cleanup.callback(proxy.unbind_unix, path)
+        if not proxy.enforce_unix_lane(path):
+            raise SandboxSetupError("Could not enforce the agent VM proxy policy")
+        token = proxy.register_sandbox(caller_label=label, lane_key=path)
+        try:
+            yield path
+        finally:
+            events.extend(proxy.unregister_sandbox(token))
+
+
+def _expect(sock: socket.socket, deadline: float, data: bytes) -> None:
+    """The only pre-execution responses are two fixed, short acknowledgements."""
+    while data:
+        sock.settimeout(wire.remaining(deadline))
+        packet = sock.recv(len(data))
+        if not packet or not data.startswith(packet):
+            raise wire.ProtocolError("missing or incompatible agent VM handshake")
+        data = data[len(packet):]
+
+
+def run_agent_vm(
+    cmd: list[str], *, target: Path, prompt: str, timeout: float,
+    env: dict[str, str], proxy_hosts: Sequence[str], caller_label: str,
+    system_prompt: str | None = None, output: Path | None = None,
+    context_dirs: Sequence[Path] = (), events_output: Path | None = None,
+    dispatcher: Path | None = None, recheck: Callable[[], bool] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a delegated agent. Only a confirmed pre-launch error can be retried.
+
+    The caller declares the input roots and optional run directory. There is
+    no writable host share. Read-only delegations have no output capability.
+    """
+    if not cmd or cmd[0] != wire.AGENT or not math.isfinite(timeout) or timeout <= 0:
+        raise SandboxSetupError("Invalid agent VM command or timeout")
+    vm = _runtime()
+    deadline = time.monotonic() + timeout
+    committed = False
+    result = Result(allow_reports=output is not None)
+    events: list[dict] = []
+    evidence = events_output or output
+    try:
+        with contextlib.ExitStack() as roots_stack:
+            roots = {}
+            for path in (target, *context_dirs, output):
+                if path is None:
+                    continue
+                if path in roots:
+                    raise wire.ProtocolError("overlapping agent VM grants")
+                if any(p.is_relative_to(path) for p in (vm.kernel, vm.initrd, vm.qemu)):
+                    raise wire.ProtocolError("VM runtime inside a snapshot root")
+                roots[path] = roots_stack.enter_context(owned_fd(open_root(path)))
+
+            job = json.dumps({
+                "args": cmd[1:], "env": env, "prompt": prompt,
+                "system_prompt": system_prompt, "timeout": timeout,
+                "roots": [str(p) for p in roots], "output": str(output) if output else None,
+            }, ensure_ascii=False).encode()
+            if len(job) > wire.MAX_JOB:
+                raise wire.ProtocolError("agent VM request size limit exceeded")
+
+            with _route(proxy_hosts, dispatcher, caller_label, events) as peer, _boot(vm) as sock:
+                def send(tag: bytes, data: bytes) -> None:
+                    sock.settimeout(wire.remaining(deadline))
+                    sock.sendall(wire.frame(tag, data))
+
+                _expect(sock, min(deadline, time.monotonic() + 60), wire.frame(b"V", wire.VERSION))
+                send(b"J", job)
+                snapshot(roots, send, exclude={evidence} if evidence else set(), deadline=deadline)
+                _expect(sock, deadline, wire.frame(b"A"))
+                if recheck and recheck():
+                    raise wire.ProtocolError("target changed during VM input preparation")
+                # From this point a lost connection may mean a *billed* job.
+                committed = True
+                send(b"G", b"")
+                wire.relay(sock.fileno(), deadline=deadline, peer=peer, receive=result.receive)
+
+            if output is not None:
+                result.publish(roots[output])
+    except TimeoutError as exc:
+        raise subprocess.TimeoutExpired(
+            cmd, timeout, output=bytes(result.stdout), stderr=bytes(result.stderr),
+        ) from exc
+    except (OSError, ValueError, RuntimeError, wire.ProtocolError) as exc:
+        # Do not interpolate hostile paths, guest bytes or credentials.
+        detail = str(exc) if isinstance(exc, wire.ProtocolError) else type(exc).__name__
+        if committed:
+            raise OSError(f"Agent VM execution or report transfer failed ({detail})") from exc
+        raise SandboxSetupError(f"Agent VM setup failed ({detail})", _SETUP) from exc
+    finally:
+        if events and evidence:
+            from core.sandbox.context import _persist_proxy_events
+            _persist_proxy_events(events, output=str(evidence), target=str(target))
+
+    assert result.status is not None
+    completed = subprocess.CompletedProcess(
+        cmd, result.status, result.stdout.decode(errors="replace"), result.stderr.decode(errors="replace"),
+    )
+    completed.sandbox_info = {  # type: ignore[attr-defined]
+        "backend": "vm", "accelerator": vm.accelerator, "proxy_events": events,
+        "proxy_enforcement": "dispatcher" if dispatcher else "vm",
+    }
+    return completed

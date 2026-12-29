@@ -1,4 +1,8 @@
-r"""Subprocess sandboxing via Linux user namespaces, Landlock, and seccomp.
+r"""Isolation for delegated agents and untrusted subprocesses.
+
+Delegated agents use run_agent_vm() on Linux and macOS. Every job needs
+a fresh guest and a successful protocol handshake. Host sandbox profiles
+apply only to the other subprocesses described below.
 
 Provides network, filesystem, and syscall-level isolation plus resource
 limits for subprocesses that handle untrusted content. Falls back
@@ -613,7 +617,9 @@ and the "cost_gate: retrying budget_ratio()" recovery log signal.
 Sandboxing by tool type:
 - PoC execution, LLM-generated code: `run_untrusted()` — full sandbox
   with restrict_reads=True + fake_home=True by default.
-- Claude sub-agents, CodeQL pack download: `sandbox()` with
+- Delegated Claude agents use `run_agent_vm()` with a dedicated proxy
+  route, read-only snapshots and validated results. See docs/agent-vm.md.
+- CodeQL pack download: `sandbox()` with
   `use_egress_proxy=True, proxy_hosts=[...]` — full network isolation
   except hostname-allowlisted HTTPS through the local proxy.
 - Scanners, compilers against attacker-derived code (gcc, semgrep,
@@ -719,6 +725,7 @@ from ._attestation import (
     pidns_attestation,
 )
 from ._capture import capture_truncated, is_synthetic
+from .agent_vm.runner import check_agent_vm_available, run_agent_vm
 from .cli import (
     add_cli_args,
     apply_cli_args,
@@ -866,6 +873,8 @@ __all__ = [
     "run_trusted",
     "run_untrusted",
     "run_untrusted_networked",
+    "run_agent_vm",
+    "check_agent_vm_available",
     # Context manager and convenience wrappers
     "sandbox",
     "set_cli_profile",

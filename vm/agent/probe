@@ -1,0 +1,42 @@
+#!/usr/bin/python3 -I
+"""Offline guest acceptance probe. No provider or credentials required."""
+
+import json
+import os
+import socket
+import sys
+import time
+from pathlib import Path
+
+
+def main():
+    request = json.load(sys.stdin)
+    target = Path(request["target"])
+    here = Path.cwd()
+    system = Path(sys.argv[sys.argv.index("--system-prompt-file") + 1])
+    checks = {
+        "uid": os.geteuid(),
+        "groups": os.getgroups(),
+        "interfaces": [name for _, name in socket.if_nameindex()],
+        "home": os.environ["HOME"],
+        "source": (target / "source.txt").read_text(),
+        "system": system.read_text(),
+        "can_write": os.access(target / "source.txt", os.W_OK),
+        "private": [p for p in request["private"] if os.path.exists(p)],
+        "port": os.access("/dev/vport0p1", os.R_OK | os.W_OK),
+        "cwd": str(here),
+    }
+    print("probe stderr", file=sys.stderr, flush=True)
+    if request.get("hang"):
+        time.sleep(300)
+    with socket.create_connection(("127.0.0.1", 61781), timeout=15) as client:
+        client.sendall(request["message"].encode())
+        checks["reply"] = client.recv(4096).decode().splitlines()[0]
+    (here / "report.md").write_text("guest report")
+    (here / "ignored.sh").write_text("excluded")
+    (here / "link.txt").symlink_to(target / "source.txt")
+    print(json.dumps(checks))
+
+
+if __name__ == "__main__":
+    main()
