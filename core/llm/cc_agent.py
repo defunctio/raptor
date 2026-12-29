@@ -35,8 +35,10 @@ _SELECTION = frozenset({
     "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL",
     "ANTHROPIC_BEDROCK_MANTLE_BASE_URL", "RAPTOR_CI",
 })
-_ENV_AUTH = frozenset({
+_ANTHROPIC_AUTH = frozenset({
     *ANTHROPIC_FIRST_PARTY_AUTH_VARS, "ANTHROPIC_CUSTOM_HEADERS",
+})
+_BEDROCK_AUTH = frozenset({
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
     "AWS_BEARER_TOKEN_BEDROCK", "AWS_REGION", "AWS_DEFAULT_REGION",
 })
@@ -144,7 +146,14 @@ def _guest_env(creds: _CCProxyCredentials | None, *, skill: bool) -> dict[str, s
         env["ANTHROPIC_AUTH_TOKEN"] = creds.token
     else:
         source = cc_subprocess_env(mint_aws_credentials=True)
-        env = {k: v for k, v in source.items() if k in _SELECTION or k in _ENV_AUTH}
+        # Never give an alternate backend the operator's first-party key,
+        # OAuth token or custom headers, even if the host has several logins.
+        allowed = _SELECTION
+        if source.get("CLAUDE_CODE_USE_BEDROCK"):
+            allowed |= _BEDROCK_AUTH
+        elif not (source.get("CLAUDE_CODE_USE_VERTEX") or source.get("CLAUDE_CODE_USE_FOUNDRY")):
+            allowed |= _ANTHROPIC_AUTH
+        env = {k: v for k, v in source.items() if k in allowed}
         for key in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
             env[key] = _ORIGIN
     if skill:

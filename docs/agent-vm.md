@@ -26,6 +26,10 @@ relax the VM requirement.
    RAPTOR searches `/usr/bin`, `/usr/local/bin` and `/opt/homebrew/bin` for
    `qemu-system-x86_64` or `qemu-system-aarch64`. On Debian the packages
    are `qemu-system-x86` and `qemu-system-arm`. Homebrew supplies `qemu`.
+   The resolved executable must belong to the current user or root, with
+   no setuid, setgid, group-write or other-write bits. Its parent
+   directories follow the image ownership rules below. On macOS the
+   system administrator group may also write the Homebrew prefix.
 3. Obtain and verify the standalone **Linux** Claude Code executable for
    x86-64 or arm64 from your approved distribution. Supply the executable
    alone, without a settings directory, tokens, wrappers or a macOS binary.
@@ -65,8 +69,10 @@ host-selected Unix socket. The VM's loopback listener is private to that job.
   passes provider settings and authorisation to the guest. Use a dedicated,
   limited credential such as an Anthropic API key or a CLI OAuth token.
   **Guest processes can read any credential passed in this mode.** The
-  egress proxy enforces the provider hostname policy on port 443, even in
-  audit mode. Configure approved gateways in
+  Bedrock route receives only the selected AWS credentials. Alternate
+  backends never receive the operator's first-party Anthropic keys,
+  OAuth token or custom headers. The egress proxy enforces the provider
+  hostname policy on port 443, even in audit mode. Configure approved gateways in
   `~/.config/raptor/cc-dispatch-proxy-hosts.json`. Guest dispatch skips
   host CLI calibration. Providers that require local profiles, keychain
   access or other host files need a compatible credential route.
@@ -89,7 +95,9 @@ all returned text and reports as untrusted.
   directories, VCS metadata and `.env*`.
   This filter cannot identify secrets embedded in arbitrary source files.
   Keep private material outside all submitted trees. Paths colliding with
-  guest system directories are refused. Empty directories may be absent.
+  guest system directories are refused. A writable run directory cannot
+  contain the target or a read-only context root. Empty directories may
+  be absent.
 - Snapshot limits are 512 MiB total, 32 MiB per file, 150,000 entries and
   64 directory levels. Job metadata and prompts share an 8 MiB limit.
   Stdout and stderr each have a 16 MiB cap. At most 32 proxy streams can

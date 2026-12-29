@@ -109,7 +109,7 @@ class TestAgenticPassGate:
         self._run(human=True, sandbox=True)  # no raise
 
     def test_human_no_sandbox_allows(self):
-        # Interactive operator who disabled the sandbox — they own the risk.
+        # A human satisfies this gate. Launch still requires an agent VM.
         self._run(human=True, sandbox=False)
 
     def test_sandbox_no_human_allows(self):

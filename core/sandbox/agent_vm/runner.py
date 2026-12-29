@@ -154,12 +154,16 @@ def run_agent_vm(
     try:
         with contextlib.ExitStack() as roots_stack:
             roots = {}
-            for path in (target, *context_dirs, output):
+            inputs = (target, *context_dirs)
+            # A writable ancestor would let the agent rename a read-only
+            # input tree. A separate output *inside* the target is safe:
+            # snapshot() prunes nested grants and stages each exactly once.
+            if output is not None and any(p.is_relative_to(output) for p in inputs):
+                raise wire.ProtocolError("overlapping agent VM grants")
+            for path in (*inputs, output):
                 if path is None:
                     continue
                 if path in roots:
-                    if path == output:
-                        raise wire.ProtocolError("overlapping agent VM grants")
                     continue  # Duplicate read-only grants need only one copy.
                 if any(p.is_relative_to(path) for p in (vm.kernel, vm.initrd, vm.qemu)):
                     raise wire.ProtocolError("VM runtime inside a snapshot root")

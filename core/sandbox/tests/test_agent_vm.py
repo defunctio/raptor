@@ -39,7 +39,8 @@ def image(tmp_path, monkeypatch):
         path.chmod(0o600)
     monkeypatch.setenv("RAPTOR_CC_VM_DIR", str(directory))
     qemu = tmp_path / "qemu"
-    qemu.touch()
+    qemu.write_bytes(b"fixture")
+    qemu.chmod(0o755)
     monkeypatch.setattr(config, "shutil", SimpleNamespace(which=lambda exe, path: str(qemu)))
     monkeypatch.setattr(config, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(config, "platform", SimpleNamespace(machine=lambda: "arm64"))
@@ -89,6 +90,28 @@ def test_unsafe_or_unavailable_image_prevents_launch(image, unsafe, monkeypatch)
         runner.run_agent_vm([wire.AGENT], target=image, env={}, prompt="private",
                             timeout=1, proxy_hosts=["example.invalid"], caller_label="test")
     forbidden.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o775, 0o757, 0o4755, 0o2755])
+def test_unsafe_hypervisor_rejected_after_resolving_package_link(image, mode):
+    link = image.parent / "qemu"
+    binary = link.rename(image.parent / "packaged-qemu")
+    link.symlink_to(binary)
+    assert config.AgentVM.discover().qemu == binary
+    binary.chmod(mode)
+    with pytest.raises(SandboxSetupError, match="hypervisor"):
+        runner._runtime()
+
+
+def test_resolved_hypervisor_parent_cannot_be_publicly_writable(image):
+    directory = image.parent / "package"
+    directory.mkdir()
+    link = image.parent / "qemu"
+    binary = link.rename(directory / "bin")
+    link.symlink_to(binary)
+    directory.chmod(0o777)
+    with pytest.raises(SandboxSetupError, match="directory permissions"):
+        runner._runtime()
 
 
 def test_no_host_agent_or_unsafe_launch_arguments(image):
@@ -200,6 +223,21 @@ def test_recheck_prevents_launch_after_snapshot(machine):
     assert machine.stopped
     assert machine.received[-1] == (b"F", b"")
     assert not any(tag == b"G" for tag, _ in machine.received)
+
+
+def test_writable_output_cannot_contain_read_only_grants(machine):
+    nested = machine.output / "prior"
+    nested.mkdir()
+    for context in (machine.output, nested):
+        with pytest.raises(SandboxSetupError, match="overlapping"):
+            machine.run(_READY + _DONE, context_dirs=(context,))
+    assert not machine.received and not machine.stopped
+
+
+def test_image_never_enters_snapshot(image, machine):
+    with pytest.raises(SandboxSetupError, match="VM runtime"):
+        machine.run(_READY + _DONE, context_dirs=(image,))
+    assert not machine.received and not machine.stopped
 
 
 @pytest.mark.parametrize("reply", [

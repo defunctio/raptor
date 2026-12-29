@@ -11,6 +11,30 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def _check_parents(path: Path, *, hypervisor: bool = False) -> None:
+    """Prevent substitution between admission and QEMU opening its files."""
+    for parent in path.parents:
+        info = parent.stat()
+        if info.st_uid not in (0, os.geteuid()):
+            raise ValueError("untrusted agent VM runtime directory owner")
+        if not info.st_mode & 0o022:
+            continue
+        # A root-owned sticky directory such as /tmp protects the next
+        # component, whose owner and mode are checked separately.
+        if info.st_uid == 0 and info.st_mode & stat.S_ISVTX:
+            continue
+        # Homebrew can use an admin-writable prefix. Limit the exception
+        # to the system tool, never the operator's private image tree.
+        if hypervisor and sys.platform == "darwin" and not info.st_mode & 0o002:
+            import grp
+            try:
+                if grp.getgrgid(info.st_gid).gr_name == "admin":
+                    continue
+            except KeyError:
+                raise ValueError("unknown agent VM runtime group") from None
+        raise ValueError("unsafe agent VM runtime directory permissions")
+
+
 @dataclass(frozen=True)
 class AgentVM:
     qemu: Path
@@ -34,18 +58,20 @@ class AgentVM:
         tool = shutil.which(f"qemu-system-{arch}", path="/usr/bin:/usr/local/bin:/opt/homebrew/bin")
         if not tool:
             raise ValueError(f"install qemu-system-{arch} for agent VMs")
+        # Package managers commonly install a symlink. Check its final
+        # target and execute that same absolute path without a PATH search.
+        qemu = Path(tool).resolve(strict=True)
+        _check_parents(qemu, hypervisor=True)
+        info = qemu.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid())
+                or info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID)
+                or not os.access(qemu, os.X_OK) or not info.st_size):
+            raise ValueError("unsafe agent VM hypervisor ownership, permissions or file type")
         image = Path(os.environ.get("RAPTOR_CC_VM_DIR") or Path.home() / ".config/raptor/agent-vm")
         if not image.is_absolute() or ".." in image.parts or image.is_symlink():
             raise ValueError("RAPTOR_CC_VM_DIR must be an absolute image directory")
         image = image.resolve(strict=True)
-        # A writable ancestor could be used to substitute both image files
-        # after inspection. A root-owned sticky system temp directory is
-        # safe provided the next component, like all others, is trusted.
-        for parent in image.parents:
-            info = parent.stat()
-            sticky = info.st_uid == 0 and info.st_mode & stat.S_ISVTX
-            if info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022 and not sticky):
-                raise ValueError("unsafe agent VM image parent")
+        _check_parents(image)
         if (image / "probe-only").exists():
             raise ValueError("a test probe cannot run agent delegations")
         kernel = image / "vmlinuz"
@@ -57,4 +83,4 @@ class AgentVM:
                     or (path != image and (info.st_nlink != 1 or info.st_size == 0))
                     or not os.access(path, os.R_OK)):
                 raise ValueError("unsafe agent VM image ownership, permissions or file type")
-        return cls(Path(tool).resolve(), kernel.resolve(), initrd.resolve(), machine, accelerator)
+        return cls(qemu, kernel, initrd, machine, accelerator)

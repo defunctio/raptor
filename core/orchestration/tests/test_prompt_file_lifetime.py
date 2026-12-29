@@ -107,6 +107,22 @@ def test_env_passes_only_selected_provider_settings(dispatch, monkeypatch):
         assert env[key] == cc_agent._ORIGIN
 
 
+@pytest.mark.parametrize(("backend", "expected"), [
+    ("", cc_agent._ANTHROPIC_AUTH),
+    ("BEDROCK", cc_agent._BEDROCK_AUTH),
+    ("VERTEX", set()),
+    ("FOUNDRY", set()),
+])
+def test_env_restricts_credentials_to_the_selected_provider(monkeypatch, backend, expected):
+    names = cc_agent._ANTHROPIC_AUTH | cc_agent._BEDROCK_AUTH
+    source = dict.fromkeys(names, "synthetic")
+    if backend:
+        source[f"CLAUDE_CODE_USE_{backend}"] = "1"
+    monkeypatch.setattr(cc_adapter, "cc_subprocess_env", lambda **kwargs: source)
+    env = cc_agent._guest_env(None, skill=False)
+    assert env.keys() & names == expected
+
+
 @pytest.mark.parametrize("error", [
     OSError("failed"), SandboxSetupError("boot failed"), subprocess.TimeoutExpired([], 1),
     RuntimeError("unexpected"), KeyboardInterrupt(), SystemExit(1),
