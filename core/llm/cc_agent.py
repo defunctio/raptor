@@ -7,7 +7,7 @@ import math
 import os
 import subprocess
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from core.llm.cc_adapter import CCDispatchConfig
@@ -20,16 +20,16 @@ from core.security.credential_env import ANTHROPIC_FIRST_PARTY_AUTH_VARS
 logger = logging.getLogger(__name__)
 _CC_CREDENTIAL_MODE_ENV = "RAPTOR_CC_CREDENTIAL_MODE"
 _ORIGIN = f"http://127.0.0.1:{PORT}"
-_MODEL_VARS = (
-    "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+_AUX_MODELS = (
+    "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
     "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
-    "RAPTOR_CC_MODEL", "RAPTOR_CC_FALLBACK_MODEL",
 )
+_MODEL_VARS = (*_AUX_MODELS, "ANTHROPIC_MODEL", "RAPTOR_CC_MODEL", "RAPTOR_CC_FALLBACK_MODEL")
 # A second, deliberately small allowlist after cc_subprocess_env. Never
 # forward host path/configuration lookups, proxy passwords, session tokens
 # or an entire provider prefix into a machine handling hostile inputs.
 _SELECTION = frozenset({
-    *_MODEL_VARS, "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_MANTLE",
     "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
     "CLAUDE_CODE_SKIP_MANTLE_AUTH", "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
     "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL",
@@ -81,8 +81,34 @@ class AgentSpend:
             return self.dispatcher_usd
 
 
+def _guest_models(
+    config: CCDispatchConfig, *, proxy: bool,
+) -> tuple[CCDispatchConfig, dict[str, str], list[str] | None]:
+    """Resolve the guest command, model environment and token scope together."""
+    from core.llm.config import CLAUDECODE_SESSION_MODEL
+
+    selection = {key: os.environ.get(key, "").strip() for key in _MODEL_VARS}
+    primary = config.model or selection["RAPTOR_CC_MODEL"] or selection["ANTHROPIC_MODEL"]
+    if primary == CLAUDECODE_SESSION_MODEL:
+        primary = selection["ANTHROPIC_MODEL"]
+    fallback = config.fallback_model or ""
+    env = {key: selection[key] for key in _AUX_MODELS if selection[key]}
+    if proxy and os.environ.get("CLAUDE_CODE_USE_BEDROCK"):
+        from core.llm.bedrock_prefixes import mantle_model_id
+        primary = mantle_model_id(primary) if primary else ""
+        fallback = mantle_model_id(fallback) if fallback else ""
+        env = {key: mantle_model_id(value) for key, value in env.items()}
+    # There is no host session in the VM. Avoid pinning an unknown primary
+    # to a fallback or a small utility model just because one was supplied.
+    models = None
+    if primary:
+        env["ANTHROPIC_MODEL"] = primary
+        models = list(dict.fromkeys(m for m in (primary, fallback, *env.values()) if m))
+    return replace(config, model=primary or None, fallback_model=fallback or None), env, models
+
+
 def _setup_cc_proxy_credentials(
-    budget_usd: str, timeout_s: int, caller_label: str,
+    budget_usd: str, timeout_s: int, caller_label: str, *, models: list[str] | None = None,
 ) -> _CCProxyCredentials:
     from core.llm.dispatcher.client import mint_child_token
 
@@ -100,9 +126,8 @@ def _setup_cc_proxy_credentials(
     if (not child.is_absolute() or Path(socket_path).name != "llm.sock"
             or child.is_symlink() or not child.is_socket()):
         raise _CredentialConfigurationError("missing dispatcher child-plane socket (llm-child.sock)")
-    models = [os.environ[k] for k in _MODEL_VARS if os.environ.get(k)]
     minted = mint_child_token(
-        budget_usd=budget, models=models or None, ttl_s=timeout_s + 600, label=caller_label,
+        budget_usd=budget, models=models, ttl_s=timeout_s + 600, label=caller_label,
     )
     return _CCProxyCredentials(minted["token"], minted["token_id"], child, budget)
 
@@ -176,7 +201,7 @@ def _guest_env(creds: _CCProxyCredentials | None, *, skill: bool) -> dict[str, s
         source = cc_subprocess_env(mint_aws_credentials=True)
         # Never give an alternate backend the operator's first-party key,
         # OAuth token or custom headers, even if the host has several logins.
-        allowed = _SELECTION
+        allowed = _SELECTION | {*_AUX_MODELS, "ANTHROPIC_MODEL"}
         if source.get("CLAUDE_CODE_USE_BEDROCK"):
             allowed |= _BEDROCK_AUTH
         elif not (source.get("CLAUDE_CODE_USE_VERTEX") or source.get("CLAUDE_CODE_USE_FOUNDRY")):
@@ -215,9 +240,13 @@ def run_cc_agent(
     creds = None
     try:
         try:
+            config, model_env, models = _guest_models(config, proxy=mode == "proxy")
             if mode == "proxy":
-                creds = _setup_cc_proxy_credentials(config.budget_usd, config.timeout_s, caller_label)
+                creds = _setup_cc_proxy_credentials(
+                    config.budget_usd, config.timeout_s, caller_label, models=models,
+                )
             env = _guest_env(creds, skill=output is not None)
+            env.update(model_env)
         except (RuntimeError, ValueError, OSError, KeyError, TypeError) as exc:
             # A dispatcher or cloud SDK error may echo a credential.
             detail = str(exc) if isinstance(exc, _CredentialConfigurationError) else type(exc).__name__

@@ -64,6 +64,46 @@ def child_route(monkeypatch):
 
 
 class TestProxyCredentialSetup:
+    @pytest.mark.parametrize(("variables", "explicit", "primary", "fallback", "scope"), [
+        ({"RAPTOR_CC_MODEL": "  primary  "}, None, "primary", None, ["primary"]),
+        ({"RAPTOR_CC_FALLBACK_MODEL": "backup"}, None, None, "backup", None),
+        ({"ANTHROPIC_SMALL_FAST_MODEL": "fast"}, None, None, None, None),
+        ({"ANTHROPIC_MODEL": "default", "RAPTOR_CC_MODEL": "override",
+          "RAPTOR_CC_FALLBACK_MODEL": "backup"}, None, "override", "backup", ["override", "backup"]),
+        ({"RAPTOR_CC_MODEL": "override"}, "direct", "direct", None, ["direct"]),
+        ({"ANTHROPIC_MODEL": "default", "ANTHROPIC_SMALL_FAST_MODEL": "fast"},
+         None, "default", None, ["default", "fast"]),
+        ({"CLAUDE_CODE_USE_BEDROCK": "1", "RAPTOR_CC_MODEL": "us.anthropic.claude-opus-4-8",
+          "RAPTOR_CC_FALLBACK_MODEL": "us.anthropic.claude-sonnet-4-6"}, None,
+         "anthropic.claude-opus-4-8", "anthropic.claude-sonnet-4-6",
+         ["anthropic.claude-opus-4-8", "anthropic.claude-sonnet-4-6"]),
+    ])
+    def test_actual_command_matches_scoped_models(
+        self, variables, explicit, primary, fallback, scope, monkeypatch, child_route, tmp_path,
+    ):
+        from unittest.mock import Mock
+
+        from core.llm.dispatcher import client
+
+        monkeypatch.delenv("RAPTOR_NO_CLAUDE", raising=False)
+        monkeypatch.delenv("CLAUDE_CODE_USE_BEDROCK", raising=False)
+        monkeypatch.setenv(agent._CC_CREDENTIAL_MODE_ENV, "proxy")
+        for key, value in variables.items():
+            monkeypatch.setenv(key, value)
+        mint = Mock(return_value={"token": "synthetic", "token_id": "id"})
+        vm = Mock()
+        monkeypatch.setattr(client, "mint_child_token", mint)
+        monkeypatch.setattr(agent, "_settle_cc_proxy_credentials", Mock())
+        monkeypatch.setattr("core.sandbox.run_agent_vm", vm)
+        config = agent.CCDispatchConfig(claude_bin=agent.GUEST_AGENT, model=explicit)
+        agent.run_cc_agent(config, target=tmp_path, prompt="test", caller_label="test",
+                           recheck=lambda: False)
+        cmd, = vm.call_args.args
+        assert (cmd[cmd.index("--model") + 1] if "--model" in cmd else None) == primary
+        assert (cmd[cmd.index("--fallback-model") + 1] if "--fallback-model" in cmd else None) == fallback
+        assert vm.call_args.kwargs["env"].get("ANTHROPIC_MODEL") == primary
+        assert mint.call_args.kwargs["models"] == scope
+
     def test_requires_dispatcher_route(self, monkeypatch):
         monkeypatch.delenv("RAPTOR_LLM_SOCKET", raising=False)
         with pytest.raises(RuntimeError, match="RAPTOR_LLM_SOCKET"):
@@ -91,7 +131,9 @@ class TestProxyCredentialSetup:
 
         import core.llm.dispatcher.client as client_mod
         monkeypatch.setattr(client_mod, "mint_child_token", _fake_mint)
-        creds = agent._setup_cc_proxy_credentials("5.00", 900, "prepass")
+        creds = agent._setup_cc_proxy_credentials(
+            "5.00", 900, "prepass", models=["claude-opus-4-8"],
+        )
         assert creds.token == "tok-secret"
         assert creds.token_id == "tid123"
         assert creds.child_socket == child_route
