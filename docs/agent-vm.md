@@ -3,7 +3,10 @@
 Each tool-enabled Claude Code job launched by RAPTOR gets a fresh Linux kernel,
 a private home and a RAM filesystem. The host starts QEMU once, exchanges a
 versioned handshake, copies the approved inputs and authorises a single job.
-On completion, interruption, failure or timeout it kills and reaps QEMU.
+An isolated host supervisor owns QEMU and waits for it to exit. Closing
+the worker's lifetime pipe stops QEMU on completion, interruption, failure
+or timeout. The supervisor runs outside the worker's process group and
+also checks its parent, so killing the worker or its group stops the VM.
 A missing image, unavailable accelerator or bad handshake prevents execution.
 There is no host-agent fallback.
 
@@ -42,7 +45,9 @@ relax the VM requirement.
 vm/agent/build /absolute/path/to/linux-claude "$HOME/.config/raptor/agent-vm"
 ```
 
-For upgrades, build into a fresh directory and set `RAPTOR_CC_VM_DIR` to its
+**Rebuild existing guest images for protocol v3.** The launcher rejects older
+guests before sending job data, including credentials. Build into a fresh
+directory and set `RAPTOR_CC_VM_DIR` to its
 absolute path. Rebuild after updating the CLI, guest protocol, RAPTOR helpers
 or guest dependencies. The kernel (`vmlinuz`) and initramfs
 (`initramfs.cpio.gz`) must be ordinary single-link files. The image directory,
@@ -62,7 +67,11 @@ host-selected Unix socket. The VM's loopback listener is private to that job.
   `RAPTOR_CC_CREDENTIAL_MODE=proxy`. The child receives a short-lived,
   budgeted token and can reach only the dispatcher child socket. Provider
   credentials and the token-management socket stay on the host. RAPTOR
-  reads spend and requests revocation when the job ends. An unavailable
+  reads spend and requests revocation when the job ends. Reviewers charge
+  the larger of the dispatcher booking and the CLI's reported cost, including
+  on failures and timeouts. A forcibly killed worker cannot perform that
+  settlement. Its VM is still stopped and the token expires automatically.
+  An unavailable
   child route or failed mint blocks that job. Proxy mode supports the
   Anthropic API and Bedrock routes.
 - Without a dispatcher the default is `env`. A small explicit allowlist
@@ -90,16 +99,26 @@ all returned text and reports as untrusted.
   Production waits at most 60 seconds for the guest handshake, subject to
   the call's remaining time.
 - A read-only snapshot preserves absolute paths and file modification times
-  for the target and declared context directories. Copying a checklist
-  does not reset its age. Prior runs need an explicit context grant.
-  The host skips links (including symlinked checklists), special files,
-  other devices, reserved host evidence, common credential and settings
-  directories, VCS metadata and `.env*`.
+  for the target and declared context directories. For a single-file target,
+  the VM creates its parent directory and receives only that file. A nested
+  run with a `.raptor-run.json` record needs an explicit context grant.
+  The host checks RAPTOR config and signing-key locations and protected
+  file identities. It skips links, special files, other devices, reserved
+  host evidence, common credential and settings directories, VCS metadata
+  and `.env*`.
   This filter cannot identify secrets embedded in arbitrary source files.
   Keep private material outside all submitted trees. Paths colliding with
   guest system directories are refused. A writable run directory cannot
   contain the target or a read-only context root. Empty directories may
   be absent.
+- For a project run's standard `checklist.json` link to `../checklist.json`,
+  the host verifies the project and run directory independently, then reads
+  only the project's inventory through pinned descriptors. It checks the
+  inventory frame and any shard digests and stages a regular read-only file
+  with the original document or index timestamp. Both the combined source
+  and the staged document must fit the 32 MiB file limit. The project slot
+  stays on the host, even when initially empty. Rebuilding it in the guest
+  cannot change the host inventory.
 - Snapshot limits are 512 MiB total, 32 MiB per file, 150,000 entries and
   64 directory levels. Job metadata and prompts share an 8 MiB limit.
   Stdout and stderr each have a 16 MiB cap. At most 32 proxy streams can
@@ -111,7 +130,10 @@ all returned text and reports as untrusted.
   hidden or unsafe paths, writes into existing subdirectories, overwrites,
   case or Unicode aliases and reserved evidence names. The host assigns
   file modes.
-  The parent owns the run lifecycle, proxy evidence and credential ledger.
+  An empty, read-only guest mount over the run record tells helpers that the
+  parent owns the run lifecycle. The guest omits activity summaries and
+  other host evidence from report export. The host independently rejects
+  attempts to publish those files or replace a project inventory.
 - Host syscall audit tools cannot trace the guest CLI. The host observes
   proxy events, exit status, captured streams and declared reports.
 
