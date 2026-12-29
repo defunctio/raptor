@@ -18,6 +18,9 @@ from core.sandbox.agent_vm import protocol as wire
 from core.sandbox.agent_vm import runner
 from core.testing.proxy_scope import isolated_proxy_scope
 
+# Real launch admission seals key registration for the life of its process.
+pytestmark = pytest.mark.fresh_process
+
 
 @pytest.fixture
 def image(tmp_path, monkeypatch):
@@ -181,7 +184,8 @@ def machine(image, tmp_path, monkeypatch):
     def run(reply, **kwargs):
         state.reply = reply
         return runner.run_agent_vm(
-            [wire.AGENT, "-p"], target=source, env={"USER": "test"}, prompt="user 🦖",
+            kwargs.pop("cmd", [wire.AGENT, "-p"]), target=kwargs.pop("target", source),
+            env={"USER": "test"}, prompt="user 🦖",
             system_prompt="instructions", timeout=kwargs.pop("timeout", 3),
             proxy_hosts=["example.invalid"], caller_label="test", output=output, **kwargs,
         )
@@ -209,6 +213,63 @@ def test_handshake_and_captured_streams(machine):
     assert job["args"] == ["-p"] and job["prompt"] == "user 🦖"
     assert job["system_prompt"] == "instructions"
     assert job["roots"] == [str(machine.target), str(machine.output)]
+
+
+@pytest.mark.parametrize("placement", ["target", "context", "output", "file", "alias", "missing"])
+def test_credential_path_blocks_before_guest_boot(machine, monkeypatch, tmp_path, placement):
+    context = tmp_path / "context"
+    context.mkdir()
+    root = {"output": machine.output, "missing": machine.output,
+            "context": context}.get(placement, machine.target)
+    config = root / "private-models.json"
+    if placement != "missing":
+        config.write_text('{"private":"synthetic"}')
+        config.chmod(0o600)
+    if placement == "alias":
+        (tmp_path / "other-name").symlink_to(config)
+        config = tmp_path / "other-name"
+    monkeypatch.setenv("RAPTOR_CONFIG", str(config))
+    with pytest.raises(SandboxSetupError, match="protected credential"):
+        machine.run(_READY + _DONE, context_dirs=(context,),
+                    target=config if placement == "file" else machine.target)
+    assert not machine.received and not machine.stopped
+
+
+def test_signing_key_directory_and_descendants_never_enter_guest(machine, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(machine.target))
+    private = machine.target / "raptor" / "private"
+    private.mkdir(parents=True)
+    (private / "key").write_text("synthetic")
+    for path in (machine.target, private.parent, private, private / "key"):
+        with pytest.raises(SandboxSetupError, match="protected credential"):
+            machine.run(_READY + _DONE, target=path)
+    assert not machine.received and not machine.stopped
+
+
+def test_single_file_grant_copies_no_siblings(machine):
+    target = machine.target / "file"
+    (machine.target / "other").write_text("private")
+    cmd = [wire.AGENT, "--add-dir", str(target)]
+    machine.run(_READY + _DONE, target=target, cmd=cmd)
+    job = json.loads(machine.received[0][1])
+    assert job["file_target"] == str(target)
+    assert job["roots"] == [str(target), str(machine.output)]
+    assert job["args"] == ["--add-dir", str(target.parent)]
+    assert cmd[-1] == str(target)
+    assert [body for tag, body in machine.received if tag == b"B"] == [b"contents"]
+
+
+def test_only_explicit_prior_run_is_staged(machine):
+    prior = machine.target / "out"
+    for name in ("included", "excluded"):
+        run = prior / name
+        run.mkdir(parents=True)
+        (run / "report.md").write_text(name)
+        (run / ".raptor-run.json").write_text("metadata")
+    machine.run(_READY + _DONE, context_dirs=(prior / "included",))
+    assert sorted(body for tag, body in machine.received if tag == b"B") == [
+        b"contents", b"included",
+    ]
 
 
 def test_wrong_handshake_gets_no_job(machine):

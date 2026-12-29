@@ -56,8 +56,53 @@ def test_no_symlink_ancestors_or_broad_grants(tmp_path):
             transfer.open_root(path)
 
 
+def test_single_file_grant_refuses_special_and_filtered_inputs(tmp_path):
+    (tmp_path / "real").write_text("data")
+    (tmp_path / "alias").symlink_to("real")
+    (tmp_path / "hard").hardlink_to(tmp_path / "real")
+    (tmp_path / ".env.local").write_text("private")
+    os.mkfifo(tmp_path / "fifo")
+    for path in tmp_path.iterdir():
+        with pytest.raises(wire.ProtocolError):
+            transfer.open_root(path, allow_file=True)
+
+
+def test_snapshot_rechecks_current_config_after_root_admission(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    config = source / "custom.json"
+    config.write_text("synthetic")
+    sent = []
+    with owned_fd(transfer.open_root(source)) as fd:
+        denied = transfer.protected_objects([source])
+        monkeypatch.setenv("RAPTOR_CONFIG", str(config))
+        with pytest.raises(wire.ProtocolError, match="protected credential"):
+            transfer.snapshot(
+                {source: fd}, lambda tag, data: sent.append(data), exclude=set(),
+                deadline=time.monotonic() + 10, denied=denied,
+            )
+    assert not sent
+
+
+@pytest.mark.parametrize("which", ["root", "directory", "file"])
+def test_protected_identity_is_checked_throughout_walk(tmp_path, which):
+    directory = tmp_path / "dir"
+    directory.mkdir()
+    file = directory / "input"
+    file.write_text("private")
+    info = {"directory": directory, "file": file, "root": tmp_path}[which].stat()
+    sent = []
+    with (owned_fd(transfer.open_root(tmp_path)) as fd,
+          pytest.raises(wire.ProtocolError, match="credential object")):
+        transfer.snapshot(
+            {tmp_path: fd}, lambda tag, data: sent.append(data), exclude=set(),
+            deadline=time.monotonic() + 10, denied=frozenset({(info.st_dev, info.st_ino)}),
+        )
+    assert not sent
+
+
 def test_parent_policy_can_be_staged_but_never_published_by_guest(tmp_path):
-    for name in transfer._HOST_FILES:
+    for name in wire.HOST_FILES:
         (tmp_path / name).write_text(name)
         for proposed in (name, f"{name}/data.md"):
             with pytest.raises(wire.ProtocolError):
@@ -67,6 +112,32 @@ def test_parent_policy_can_be_staged_but_never_published_by_guest(tmp_path):
         "pipeline-config-overrides.json", "parent-checklist-pointer.json",
         "selected-findings.json", "validate-postpass.json",
     }
+
+
+def test_validation_finalizer_evidence_does_not_drop_valid_reports(tmp_path, monkeypatch):
+    from core.run.metadata import _finalize_egress_summary
+    from core.sandbox.agent_vm import guest
+
+    work = tmp_path / "guest"
+    out = tmp_path / "host"
+    work.mkdir()
+    out.mkdir()
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    # Legacy helpers can write activity even in the absence of any events.
+    _finalize_egress_summary(work)
+    assert (work / "sandbox-activity.txt").is_file()
+    (work / "validation-report.md").write_text("complete")
+    (work / "SANDBOX-TRIAGE.JSON").write_text("guest-only")
+    (work / "proxy-events.jsonl").mkdir()
+    (work / "proxy-events.jsonl" / "file.md").write_text("guest-only")
+    result = transfer.Result(allow_reports=True)
+    monkeypatch.setattr(guest, "_send", lambda fd, tag, data=b"": result.receive(tag, data))
+    guest._export(-1, work, set())
+    result.receive(b"R", bytes(4))
+    with owned_fd(transfer.open_root(out)) as fd:
+        result.publish(fd)
+    assert list(out.iterdir()) == [out / "validation-report.md"]
+    assert (out / "validation-report.md").read_text() == "complete"
 
 
 @pytest.mark.parametrize("limit", ["MAX_INPUT", "MAX_ENTRIES"])

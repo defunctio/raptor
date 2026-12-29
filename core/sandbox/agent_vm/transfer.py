@@ -6,7 +6,7 @@ import os
 import stat
 import struct
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from core.source.beneath import open_dir_beneath
@@ -22,54 +22,137 @@ _SKIP = frozenset({
     ".git", ".svn", ".hg", ".aws", ".ssh", ".gnupg", ".config", ".claude",
     ".claude.json", ".mcp.json", ".venv", "__pycache__", ".netrc", ".npmrc",
 })
-_RESERVED = frozenset({
-    "proxy-events.jsonl", "proxy-events.count.json", "cc-proxy-spend.json",
-    "credential-posture.json", "sandbox-summary.json", "sandbox-events.jsonl",
-    "sandbox-audit-degraded.json", "egress-summary.json", "sandbox-activity.txt",
-    "events.jsonl", "dispatch-child-tail.log", "agent-vm.jsonl",
-})
-# A skill may consume these handoffs when staged by the parent. It cannot
-# manufacture one on the host if the operator did not supply it.
-_HOST_FILES = _RESERVED | {
-    "pipeline-config-overrides.json", "parent-checklist-pointer.json",
-    "selected-findings.json", "validate-postpass.json",
-}
 
 
-def open_root(path: Path) -> int:
-    """Pin an already canonicalised directory, including all ancestors."""
+def _skip(name: str) -> bool:
+    key = name.casefold()
+    return key in _SKIP or key in wire.RESERVED or key.startswith((".env", ".raptor-"))
+
+
+def protected_objects(paths: Iterable[Path]) -> frozenset[tuple[int, int]]:
+    """Reject credential grants and retain denied identities for the whole walk.
+
+    The active launch holds RAPTOR's registered key and config identities.
+    Check locations too, including missing files, overrides and the default
+    location after an override is removed. Never send a path in an error.
+    """
+    from core.sandbox._protected_paths import legacy_config_to_hide
+    from core.security.config_location import config_location, key_folder_locations
+    paths = tuple(paths)
+    denied: set[tuple[int, int]] = set()
+    for location in (config_location(), *key_folder_locations()):
+        if any(location.covered_by(path) or path.is_relative_to(location.folder)
+               for path in paths):
+            raise wire.ProtocolError("VM grant overlaps a protected credential location")
+        denied.update(location.identities)
+    legacy = legacy_config_to_hide()
+    if legacy:
+        denied.update(legacy.identities)
+        if any(path.is_relative_to(legacy.cover) for path in paths):
+            raise wire.ProtocolError("VM grant overlaps a protected credential location")
+    return frozenset(denied)
+
+
+def check_identity(info: os.stat_result, denied: frozenset[tuple[int, int]]) -> None:
+    if (info.st_dev, info.st_ino) in denied:
+        raise wire.ProtocolError("VM grant reaches a protected credential object")
+
+
+def open_root(path: Path, *, allow_file: bool = False) -> int:
+    """Pin an absolute grant without granting siblings of a single-file target."""
     if (not path.is_absolute() or ".." in path.parts or path.anchor != "/"
-            or path == Path("/") or Path.home().is_relative_to(path)):
+            or path == Path("/") or Path.home().is_relative_to(path)
+            or any(_skip(part) for part in path.parts)):
         raise wire.ProtocolError("unsafe VM input or output root")
-    return open_dir_beneath(Path("/"), path.relative_to("/"))
+    if not allow_file:
+        return open_dir_beneath(Path("/"), path.relative_to("/"))
+    with owned_fd(open_dir_beneath(Path("/"), path.parent.relative_to("/"))) as parent:
+        info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            flags = os.O_DIRECTORY
+        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and path.parent != Path("/"):
+            flags = os.O_NONBLOCK
+        else:
+            raise wire.ProtocolError("unsafe VM target type")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | flags, dir_fd=parent)
+        try:
+            if not os.path.samestat(info, os.fstat(fd)):
+                raise wire.ProtocolError("VM target changed while opening")
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+
+def _read_file(fd: int, info: os.stat_result, remaining: int) -> bytes:
+    """Consume an owned descriptor and verify its identity and size around the read."""
+    with open_owned_fd(fd, "rb") as src:
+        current = os.fstat(src.fileno())
+        if (not os.path.samestat(info, current) or current.st_nlink != 1
+                or not stat.S_ISREG(current.st_mode)):
+            raise wire.ProtocolError("VM input file changed")
+        if info.st_size > min(wire.MAX_FILE, remaining):
+            raise wire.ProtocolError("VM input file or byte limit exceeded")
+        data = src.read(info.st_size + 1)
+        after = os.fstat(src.fileno())
+        if (len(data) != info.st_size or after.st_nlink != 1 or after.st_size != info.st_size
+                or after.st_mtime_ns != info.st_mtime_ns or after.st_ctime_ns != info.st_ctime_ns):
+            raise wire.ProtocolError("VM input changed during copy")
+    return data
 
 
 def snapshot(
     roots: dict[Path, int], send: Callable[[bytes, bytes], None], *,
     exclude: set[Path], deadline: float,
+    denied: frozenset[tuple[int, int]] = frozenset(),
 ) -> None:
     """Do not follow links or open special files, even under concurrent swaps."""
+    # Retain the pre-boot identities as well as any locations that changed
+    # during boot. A credential rename must never make the old object public.
+    denied |= protected_objects(roots)
     remaining = MAX_INPUT
     entries = MAX_ENTRIES
 
+    def emit(path: Path, info: os.stat_result, data: bytes) -> None:
+        nonlocal remaining
+        name = os.fsencode(path)
+        if len(name) > 4096 or len(data) > min(wire.MAX_FILE, remaining):
+            raise wire.ProtocolError("VM input file or byte limit exceeded")
+        if not -(1 << 63) <= info.st_mtime_ns < 1 << 63:
+            raise wire.ProtocolError("unsupported VM input timestamp")
+        remaining -= len(data)
+        send(b"F", wire.MTIME.pack(info.st_mtime_ns) + name)
+        send(b"B", data)
+
+    def count() -> None:
+        nonlocal entries
+        wire.remaining(deadline)
+        entries -= 1
+        if entries < 0:
+            raise wire.ProtocolError("VM input entry limit exceeded")
+
     def visit(base: Path, directory: int, device: int, depth: int) -> None:
-        nonlocal remaining, entries
         if depth > 64:
             raise wire.ProtocolError("VM input depth limit exceeded")
+        if depth:
+            # Check the pinned directory before reading any sibling of the
+            # marker. Explicitly granted prior runs are walked at depth zero.
+            try:
+                os.stat(wire.RUN_RECORD, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                return
         with os.scandir(directory) as children:
             for child in children:
-                wire.remaining(deadline)
-                entries -= 1
-                if entries < 0:
-                    raise wire.ProtocolError("VM input entry limit exceeded")
+                count()
                 path = base / child.name
-                key = child.name.casefold()
-                if (key in _SKIP or key in _RESERVED or key.startswith((".env", ".raptor-"))
-                        or path in exclude or path in roots):
+                if _skip(child.name) or path in exclude or path in roots:
                     continue
                 info = child.stat(follow_symlinks=False)
                 if info.st_dev != device:
                     continue
+                check_identity(info, denied)
                 if stat.S_ISDIR(info.st_mode):
                     with owned_fd(os.open(
                         child.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY,
@@ -79,33 +162,20 @@ def snapshot(
                             raise wire.ProtocolError("VM input directory changed")
                         visit(path, sub, device, depth + 1)
                 elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                    name = os.fsencode(path)
-                    if len(name) > 4096 or info.st_size > min(wire.MAX_FILE, remaining):
-                        raise wire.ProtocolError("VM input file or byte limit exceeded")
-                    with open_owned_fd(os.open(
+                    data = _read_file(os.open(
                         child.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                         dir_fd=directory,
-                    ), "rb") as src:
-                        current = os.fstat(src.fileno())
-                        if (not os.path.samestat(info, current) or current.st_nlink != 1
-                                or not stat.S_ISREG(current.st_mode)):
-                            raise wire.ProtocolError("VM input file changed")
-                        data = src.read(info.st_size + 1)
-                        if len(data) != info.st_size:
-                            raise wire.ProtocolError("VM input size changed")
-                        after = os.fstat(src.fileno())
-                        if (after.st_nlink != 1 or after.st_size != info.st_size
-                                or after.st_mtime_ns != info.st_mtime_ns
-                                or after.st_ctime_ns != info.st_ctime_ns):
-                            raise wire.ProtocolError("VM input changed during copy")
-                    if not -(1 << 63) <= info.st_mtime_ns < 1 << 63:
-                        raise wire.ProtocolError("unsupported VM input timestamp")
-                    remaining -= len(data)
-                    send(b"F", wire.MTIME.pack(info.st_mtime_ns) + name)
-                    send(b"B", data)
+                    ), info, remaining)
+                    emit(path, info, data)
 
     for root, fd in roots.items():
-        visit(root, fd, os.fstat(fd).st_dev, 0)
+        info = os.fstat(fd)
+        check_identity(info, denied)
+        if stat.S_ISREG(info.st_mode):
+            count()
+            emit(root, info, _read_file(os.dup(fd), info, remaining))
+        else:
+            visit(root, fd, info.st_dev, 0)
     send(b"F", b"")
 
 
@@ -119,7 +189,7 @@ def _report_path(raw: bytes) -> Path:
     if (not 0 < len(raw) <= 1024 or len(parts) > 16 or "\\" in text
             or any(not p or p.startswith(".") or len(p.encode()) > 255 for p in parts)
             or not text.isprintable() or path.suffix not in wire.REPORT_SUFFIXES
-            or parts[0].casefold() in _HOST_FILES):
+            or parts[0].casefold() in wire.HOST_FILES):
         raise wire.ProtocolError("refused unsafe VM report path")
     return path
 

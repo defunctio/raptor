@@ -20,7 +20,7 @@ from core.sandbox.agent_vm import runner
 from core.testing.module_bindings import patch_module_attribute
 from core.testing.proxy_scope import isolated_proxy_scope
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.fresh_process]
 
 
 @pytest.fixture
@@ -59,15 +59,22 @@ def guest(monkeypatch, tmp_path):
     (target / ".env").write_text("private")
 
     def run(message, **kwargs):
+        single = kwargs.pop("single", False)
+        private = [outside, target / "link", target / ".env"]
+        if single:
+            sibling = target / "sibling.txt"
+            sibling.write_text("not granted")
+            private.append(sibling)
         request = {
             "message": message, "target": str(target),
-            "private": [str(outside), str(target / "link"), str(target / ".env")],
+            "private": [str(p) for p in private],
+            "run": bool(kwargs.get("output")),
             "hang": kwargs.pop("hang", False),
         }
         return runner.run_agent_vm(
             [wire.AGENT, "--system-prompt-file", wire.PROMPT],
             prompt=json.dumps(request), system_prompt="system 🦖", env={},
-            target=target, proxy_hosts=["allowed.invalid"],
+            target=target / "source.txt" if single else target, proxy_hosts=["allowed.invalid"],
             caller_label="test-guest", timeout=kwargs.pop("timeout", 210), **kwargs,
         )
 
@@ -80,6 +87,8 @@ def test_guest_with_child_route(guest, tmp_path, short_sock_dir):
     path = short_sock_dir / "llm-child.sock"
     output = tmp_path / "out"
     output.mkdir()
+    record = output / ".raptor-run.json"
+    record.write_text("host-only")
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(str(path))
         server.listen()
@@ -110,15 +119,18 @@ def test_guest_with_child_route(guest, tmp_path, short_sock_dir):
         "source": "source 🦖", "system": "system 🦖", "can_write": False,
         "private": [], "port": False, "cwd": str(output), "reply": "pong",
     }
-    assert list(output.iterdir()) == [output / "report.md"]
+    assert set(output.iterdir()) == {record, output / "report.md"}
+    assert record.read_text() == "host-only"
     assert (output / "report.md").read_text() == "guest report"
 
 
 def test_guest_with_denied_connect(guest, hermetic_invalid_dns):
     with isolated_proxy_scope():
-        proc = guest("CONNECT denied.invalid:443 HTTP/1.1\r\nHost: denied.invalid:443\r\n\r\n")
+        proc = guest("CONNECT denied.invalid:443 HTTP/1.1\r\nHost: denied.invalid:443\r\n\r\n",
+                     single=True)
     assert proc.returncode == 0, proc.stderr
     checks = json.loads(proc.stdout)
+    assert checks["source"] == "source 🦖" and not checks["private"] and not checks["can_write"]
     assert " 403 " in checks["reply"]
     assert checks["cwd"] == "/run/work"
     assert any(e["result"] == "denied_host" for e in proc.sandbox_info["proxy_events"])

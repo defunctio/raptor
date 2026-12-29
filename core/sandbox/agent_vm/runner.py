@@ -8,6 +8,7 @@ import math
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -15,10 +16,11 @@ from pathlib import Path
 
 from core.config.agent_vm import AgentVM
 from core.sandbox.errors import SandboxSetupError
+from core.security.mac_key import _guard_key_launch, existing_key_launch_exclusions
 from core.source.streams import owned_fd
 
 from . import protocol as wire
-from .transfer import Result, open_root, snapshot
+from .transfer import Result, check_identity, open_root, protected_objects, snapshot
 
 _SETUP = "See docs/agent-vm.md for guest installation and host requirements."
 _BOOT_TIMEOUT_S = 60.0
@@ -128,6 +130,7 @@ def _expect(sock: socket.socket, deadline: float, data: bytes) -> None:
         data = data[len(packet):]
 
 
+@_guard_key_launch
 def run_agent_vm(
     cmd: list[str], *, target: Path, prompt: str, timeout: float,
     env: dict[str, str], proxy_hosts: Sequence[str], caller_label: str,
@@ -140,8 +143,7 @@ def run_agent_vm(
     The caller declares the input roots and optional run directory. There is
     no writable host share. Read-only delegations have no output capability.
     """
-    # Preserve the same negative admission guard as run_untrusted_networked.
-    # It must run before any input or credentials can enter a guest.
+    # Preserve the original execution-policy boundary at the backend too.
     from core.security._journal_execution_policy import refuse_unsupported_original_journal_execution
     refuse_unsupported_original_journal_execution()
     if not cmd or cmd[0] != wire.AGENT or not math.isfinite(timeout) or timeout <= 0:
@@ -161,17 +163,31 @@ def run_agent_vm(
             # snapshot() prunes nested grants and stages each exactly once.
             if output is not None and any(p.is_relative_to(output) for p in inputs):
                 raise wire.ProtocolError("overlapping agent VM grants")
-            for path in (*inputs, output):
-                if path is None:
-                    continue
-                if path in roots:
-                    continue  # Duplicate read-only grants need only one copy.
+            grants = dict.fromkeys((*inputs, output) if output is not None else inputs)
+            denied = protected_objects(grants)
+            denied |= frozenset((dev, ino) for dev, ino, _ in existing_key_launch_exclusions())
+            for path in grants:
                 if any(p.is_relative_to(path) for p in (vm.kernel, vm.initrd, vm.qemu)):
                     raise wire.ProtocolError("VM runtime inside a snapshot root")
-                roots[path] = roots_stack.enter_context(owned_fd(open_root(path)))
+                roots[path] = roots_stack.enter_context(owned_fd(open_root(
+                    path, allow_file=path == target and path not in context_dirs,
+                )))
+                check_identity(os.fstat(roots[path]), denied)
+            if output is not None:
+                from core.sandbox._protected_paths import require_config_outside_writable
+                require_config_outside_writable([output], descriptors=[roots[output]])
 
+            file_target = stat.S_ISREG(os.fstat(roots[target]).st_mode)
+            args = cmd[1:]
+            if file_target:
+                # --add-dir accepts directories. Only the named file will
+                # exist in its synthetic parent inside the guest.
+                for index in range(1, len(args)):
+                    if args[index - 1] == "--add-dir" and args[index] == str(target):
+                        args[index] = str(target.parent)
             job = json.dumps({
-                "args": cmd[1:], "env": env, "prompt": prompt,
+                "args": args, "env": env, "prompt": prompt,
+                "file_target": str(target) if file_target else None,
                 "system_prompt": system_prompt, "timeout": timeout,
                 "roots": [str(p) for p in roots], "output": str(output) if output else None,
             }, ensure_ascii=False).encode()
@@ -191,7 +207,8 @@ def run_agent_vm(
                         raise  # The overall job deadline was the limiting one.
                     raise wire.ProtocolError("agent VM boot timed out before the handshake") from exc
                 send(b"J", job)
-                snapshot(roots, send, exclude={evidence} if evidence else set(), deadline=deadline)
+                snapshot(roots, send, exclude={evidence} if evidence else set(),
+                         deadline=deadline, denied=denied)
                 _expect(sock, deadline, wire.frame(b"A"))
                 if recheck and recheck():
                     raise wire.ProtocolError("target changed during VM input preparation")
@@ -201,6 +218,9 @@ def run_agent_vm(
                 wire.relay(sock.fileno(), deadline=deadline, peer=peer, receive=result.receive)
 
             if output is not None:
+                # A create-only operation can still fill an absent config
+                # slot. Revalidate before publishing to the pinned directory.
+                check_identity(os.fstat(roots[output]), protected_objects([output]))
                 result.publish(roots[output])
     except TimeoutError as exc:
         raise subprocess.TimeoutExpired(

@@ -50,16 +50,40 @@ def _private_dir(path: Path) -> None:
     os.chown(path, _UID, _UID)
 
 
+def _withhold_run_record(output: Path) -> None:
+    """Give helpers the same lifecycle signal as run_record_withheld().
+
+    Both files are guest-local. /dev/shm is a separate tmpfs mounted by
+    init. The empty, read-only mount cannot be unlinked by the output owner.
+    """
+    source = Path("/dev/shm/agent-run-record")
+    record = output / wire.RUN_RECORD
+    source.touch(mode=0o444, exist_ok=False)
+    record.touch(mode=0o444, exist_ok=False)
+    mount = ctypes.CDLL(None).mount
+    bind, remount, readonly = 4096, 32, 1  # Linux MS_BIND, MS_REMOUNT, MS_RDONLY
+    target = os.fsencode(record)
+    if (mount(os.fsencode(source), target, None, bind, None)
+            or mount(None, target, None, bind | remount | readonly, None)
+            or record.stat().st_dev == output.stat().st_dev
+            or not os.statvfs(record).f_flag & os.ST_RDONLY):
+        raise wire.ProtocolError("cannot withhold the guest run record")
+
+
 def _stage(fd: int, job: dict) -> set[Path]:
     """Recreate approved paths so absolute paths in staged JSON still work."""
     roots = [Path(p) for p in job["roots"]]
+    file_target = Path(job["file_target"]) if job["file_target"] else None
     for root in sorted(roots, key=lambda p: len(p.parts)):
         if (not root.is_absolute() or ".." in root.parts
                 or root.resolve() != root or root.exists()
                 or root.parts[1] in ("dev", "sys", "proc", "etc", "usr", "run", "boot")
                 or root.is_relative_to(wire.RAPTOR) or root.is_relative_to(_HOME)):
             raise wire.ProtocolError("input conflicts with guest image")
-        root.mkdir(parents=True)
+        if root == file_target:
+            root.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            root.mkdir(parents=True)
     output = Path(job["output"]) if job["output"] else None
     staged = set()
     while True:
@@ -80,6 +104,7 @@ def _stage(fd: int, job: dict) -> set[Path]:
         if output and path.is_relative_to(output):
             staged.add(path)
     if output:
+        _withhold_run_record(output)
         os.chown(output, _UID, _UID)
     if job["system_prompt"]:
         system = Path(wire.PROMPT)
@@ -92,10 +117,13 @@ def _stage(fd: int, job: dict) -> set[Path]:
 def _export(fd: int, root: Path, staged: set[Path]) -> None:
     """Return new ordinary reports only. The host independently enforces policy."""
     for base, dirs, files, parent in os.fwalk(root, follow_symlinks=False):
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        top = Path(base) == root
+        dirs[:] = [d for d in dirs if not d.startswith(".")
+                   and not (top and d.casefold() in wire.HOST_FILES)]
         for name in files:
             path = Path(base) / name
-            if path in staged or name.startswith(".") or path.suffix not in wire.REPORT_SUFFIXES:
+            if (path in staged or name.startswith(".") or path.suffix not in wire.REPORT_SUFFIXES
+                    or (top and name.casefold() in wire.HOST_FILES)):
                 continue
             info = os.stat(name, dir_fd=parent, follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:

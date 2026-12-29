@@ -13,6 +13,14 @@ def main():
     request = json.load(sys.stdin)
     target = Path(request["target"])
     here = Path.cwd()
+    if request.get("run"):
+        # Match the lifecycle helper's withheld-record contract, including
+        # the read-only mount on a separate guest filesystem.
+        record = here / ".raptor-run.json"
+        assert record.is_file() and record.stat().st_size == 0
+        assert record.stat().st_dev != here.stat().st_dev
+        assert os.statvfs(record).f_flag & os.ST_RDONLY
+        (here / "sandbox-activity.txt").write_text("guest-only evidence")
     system = Path(sys.argv[sys.argv.index("--system-prompt-file") + 1])
     checks = {
         "uid": os.geteuid(),
