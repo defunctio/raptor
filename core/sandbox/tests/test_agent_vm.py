@@ -362,10 +362,13 @@ def test_only_explicit_prior_run_is_staged(machine):
 @pytest.mark.parametrize("layout", ["single", "sharded", "absent"])
 def test_pinned_project_inventory_is_input_only(machine, tmp_path, monkeypatch, layout):
     from core import inventory
+    from core.project import project
     from core.run import metadata, pin
 
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    monkeypatch.setattr(pin, "pin_project_dir", lambda run: tmp_path)
+    monkeypatch.setattr(project, "PROJECTS_DIR", tmp_path / "registry")
+    monkeypatch.setattr(pin, "_frozen_pins", {})
+    project.ProjectManager().create("fixture", str(machine.target), output_dir=str(tmp_path))
     prior = tmp_path / "prior"
     prior.mkdir()
     doc = {"files": [{"path": "file"}], "target_path": str(machine.target)}
@@ -374,6 +377,7 @@ def test_pinned_project_inventory_is_input_only(machine, tmp_path, monkeypatch, 
             monkeypatch.setattr(inventory, "_MAX_CHECKLIST_BYTES", 1)
         inventory.save_checklist(tmp_path, doc)
     for run in (machine.output, prior):
+        pin.freeze_run_pin(run, "fixture", "argv")
         metadata._setup_checklist_symlink(run, target=str(machine.target))
         assert (run / "checklist.json").readlink() == Path("../checklist.json")
     (tmp_path / "private.md").write_text("unrelated")
@@ -431,9 +435,15 @@ def test_boot_timeout_never_sends_job_or_misreports_call_deadline(machine, monke
     assert machine.stopped and not machine.received
 
 
-def test_short_job_deadline_also_bounds_boot(machine):
+def test_short_job_deadline_also_bounds_boot(machine, monkeypatch):
+    # Force expiry at the handshake. Admission itself can take more than
+    # a few milliseconds on a loaded host, before a VM has even started.
+    handshake = Mock(side_effect=TimeoutError)
+    monkeypatch.setattr(runner, "_expect", handshake)
     with pytest.raises(subprocess.TimeoutExpired):
-        machine.run(b"", timeout=0.05)
+        machine.run(b"", timeout=10)
+    handshake.assert_called_once()
+    assert handshake.call_args.args[1] <= time.monotonic() + 10
     assert machine.stopped and not machine.received
 
 
@@ -472,9 +482,17 @@ def test_bad_response_after_commit_is_not_a_retryable_setup_error(machine, reply
     assert not list(machine.output.iterdir())
 
 
-def test_timeout_preserves_partial_capture_and_tears_down(machine):
+def test_timeout_preserves_partial_capture_and_tears_down(machine, monkeypatch):
+    # Give admission its normal budget. Limit only the relay that waits
+    # for the missing end-of-job frame.
+    relay = wire.relay
+
+    def short_relay(fd, *, deadline, **kwargs):
+        relay(fd, deadline=min(deadline, time.monotonic() + 0.5), **kwargs)
+
+    monkeypatch.setattr(wire, "relay", short_relay)
     with pytest.raises(subprocess.TimeoutExpired) as failure:
-        machine.run(_READY + wire.frame(b"2", b"partial"), timeout=0.1)
+        machine.run(_READY + wire.frame(b"2", b"partial"))
     assert machine.stopped and failure.value.stderr == b"partial"
 
 
