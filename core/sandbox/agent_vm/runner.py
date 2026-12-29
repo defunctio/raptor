@@ -22,7 +22,7 @@ from core.security.mac_key import _guard_key_launch, existing_key_launch_exclusi
 from core.source.streams import owned_fd
 
 from . import protocol as wire
-from .transfer import Result, check_identity, open_root, protected_objects, snapshot
+from .transfer import Result, check_identity, open_root, prepare_checklists, protected_objects, snapshot
 
 _SETUP = "See docs/agent-vm.md for guest installation and host requirements."
 _BOOT_TIMEOUT_S = 60.0
@@ -140,7 +140,6 @@ def _expect(sock: socket.socket, deadline: float, data: bytes) -> None:
         data = data[len(packet):]
 
 
-@_guard_key_launch
 def run_agent_vm(
     cmd: list[str], *, target: Path, prompt: str, timeout: float,
     env: dict[str, str], proxy_hosts: Sequence[str], caller_label: str,
@@ -161,7 +160,7 @@ def run_agent_vm(
     vm = _runtime()
     deadline = time.monotonic() + timeout
     committed = False
-    result = Result(allow_reports=output is not None)
+    result = None
     events: list[dict] = []
     evidence = events_output or output
     try:
@@ -175,7 +174,6 @@ def run_agent_vm(
                 raise wire.ProtocolError("overlapping agent VM grants")
             grants = dict.fromkeys((*inputs, output) if output is not None else inputs)
             denied = protected_objects(grants)
-            denied |= frozenset((dev, ino) for dev, ino, _ in existing_key_launch_exclusions())
             for path in grants:
                 if any(p.is_relative_to(path) for p in (vm.kernel, vm.initrd, vm.qemu)):
                     raise wire.ProtocolError("VM runtime inside a snapshot root")
@@ -187,6 +185,11 @@ def run_agent_vm(
                 from core.sandbox._protected_paths import require_config_outside_writable
                 require_config_outside_writable([output], descriptors=[roots[output]])
 
+            # Reading a signed inventory can acquire a verification key.
+            # Complete that operation before freezing the child exclusions.
+            projects = prepare_checklists(roots, target, denied, deadline)
+            project_output = output is not None and output in projects.slots
+            result = Result(allow_reports=output is not None, project_output=project_output)
             file_target = stat.S_ISREG(os.fstat(roots[target]).st_mode)
             args = cmd[1:]
             if file_target:
@@ -198,43 +201,58 @@ def run_agent_vm(
             job = json.dumps({
                 "args": args, "env": env, "prompt": prompt,
                 "file_target": str(target) if file_target else None,
+                "project_output": project_output,
                 "system_prompt": system_prompt, "timeout": timeout,
                 "roots": [str(p) for p in roots], "output": str(output) if output else None,
             }, ensure_ascii=False).encode()
             if len(job) > wire.MAX_JOB:
                 raise wire.ProtocolError("agent VM request size limit exceeded")
 
-            with _route(proxy_hosts, dispatcher, caller_label, events) as peer, _boot(vm) as sock:
-                def send(tag: bytes, data: bytes) -> None:
-                    sock.settimeout(wire.remaining(deadline))
-                    sock.sendall(wire.frame(tag, data))
+            @_guard_key_launch
+            def launch() -> None:
+                nonlocal committed
+                blocked = denied | frozenset(
+                    (dev, ino) for dev, ino, _ in existing_key_launch_exclusions()
+                )
+                for descriptor in roots.values():
+                    check_identity(os.fstat(descriptor), blocked)
+                if not projects.sources.isdisjoint(blocked):
+                    raise wire.ProtocolError("VM inventory reaches a protected credential object")
+                wire.remaining(deadline)
+                with _route(proxy_hosts, dispatcher, caller_label, events) as peer, _boot(vm) as sock:
+                    def send(tag: bytes, data: bytes) -> None:
+                        sock.settimeout(wire.remaining(deadline))
+                        sock.sendall(wire.frame(tag, data))
 
-                boot_deadline = time.monotonic() + _BOOT_TIMEOUT_S
-                try:
-                    _expect(sock, min(deadline, boot_deadline), wire.frame(b"V", wire.VERSION))
-                except TimeoutError as exc:
-                    if deadline <= boot_deadline:
-                        raise  # The overall job deadline was the limiting one.
-                    raise wire.ProtocolError("agent VM boot timed out before the handshake") from exc
-                send(b"J", job)
-                snapshot(roots, send, exclude={evidence} if evidence else set(),
-                         deadline=deadline, denied=denied)
-                _expect(sock, deadline, wire.frame(b"A"))
-                if recheck and recheck():
-                    raise wire.ProtocolError("target changed during VM input preparation")
-                # From this point a lost connection may mean a *billed* job.
-                committed = True
-                send(b"G", b"")
-                wire.relay(sock.fileno(), deadline=deadline, peer=peer, receive=result.receive)
+                    boot_deadline = time.monotonic() + _BOOT_TIMEOUT_S
+                    try:
+                        _expect(sock, min(deadline, boot_deadline), wire.frame(b"V", wire.VERSION))
+                    except TimeoutError as exc:
+                        if deadline <= boot_deadline:
+                            raise  # The overall job deadline was the limiting one.
+                        raise wire.ProtocolError("agent VM boot timed out before the handshake") from exc
+                    send(b"J", job)
+                    snapshot(roots, send, exclude={evidence} if evidence else set(),
+                             deadline=deadline, denied=blocked, projects=projects)
+                    _expect(sock, deadline, wire.frame(b"A"))
+                    if recheck and recheck():
+                        raise wire.ProtocolError("target changed during VM input preparation")
+                    # From this point a lost connection may mean a *billed* job.
+                    committed = True
+                    send(b"G", b"")
+                    wire.relay(sock.fileno(), deadline=deadline, peer=peer, receive=result.receive)
 
-            if output is not None:
-                # A create-only operation can still fill an absent config
-                # slot. Revalidate before publishing to the pinned directory.
-                check_identity(os.fstat(roots[output]), protected_objects([output]))
-                result.publish(roots[output])
+                if output is not None:
+                    # A create-only operation can still fill an absent config
+                    # slot. Revalidate before publishing to the pinned directory.
+                    check_identity(os.fstat(roots[output]), protected_objects([output]))
+                    result.publish(roots[output])
+
+            launch()
     except TimeoutError as exc:
         raise subprocess.TimeoutExpired(
-            cmd, timeout, output=bytes(result.stdout), stderr=bytes(result.stderr),
+            cmd, timeout, output=bytes(result.stdout) if result else b"",
+            stderr=bytes(result.stderr) if result else b"",
         ) from exc
     except (OSError, ValueError, RuntimeError, wire.ProtocolError) as exc:
         # Do not interpolate hostile paths, guest bytes or credentials.

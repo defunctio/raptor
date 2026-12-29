@@ -83,12 +83,19 @@ def guest(monkeypatch, tmp_path):
     assert outside.read_text() == "private"
 
 
-def test_guest_with_child_route(guest, tmp_path, short_sock_dir):
+def test_guest_with_child_route(guest, tmp_path, short_sock_dir, monkeypatch):
+    from core.run import pin
+
     path = short_sock_dir / "llm-child.sock"
     output = tmp_path / "out"
     output.mkdir()
     record = output / ".raptor-run.json"
     record.write_text("host-only")
+    monkeypatch.setattr(pin, "pin_project_dir", lambda run: tmp_path)
+    slot = tmp_path / "checklist.json"
+    inventory = {"target_path": str(tmp_path / "target"), "files": [{"path": "source.txt"}]}
+    slot.write_text(json.dumps(inventory))
+    (output / slot.name).symlink_to("../checklist.json")
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(str(path))
         server.listen()
@@ -119,7 +126,9 @@ def test_guest_with_child_route(guest, tmp_path, short_sock_dir):
         "source": "source 🦖", "system": "system 🦖", "can_write": False,
         "private": [], "port": False, "cwd": str(output), "reply": "pong",
     }
-    assert set(output.iterdir()) == {record, output / "report.md"}
+    assert set(output.iterdir()) == {record, output / "report.md", output / slot.name}
+    assert (output / slot.name).is_symlink()
+    assert json.loads(slot.read_text()) == inventory
     assert record.read_text() == "host-only"
     assert (output / "report.md").read_text() == "guest report"
 

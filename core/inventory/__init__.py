@@ -318,8 +318,6 @@ def _load_checklist_index(
     for a TAMPERED frame, just before the refusal raises) — same
     contract as :func:`_single_file_frame_gate`.
     """
-    from core.json import loads
-
     raw = (_read_file_hardened(
         index_path, _MAX_CHECKLIST_INDEX_BYTES, "checklist index",
 
@@ -327,6 +325,16 @@ def _load_checklist_index(
         index_path, _MAX_CHECKLIST_INDEX_BYTES, "checklist index",
         original_record_out=original_record_out,
     ))
+    return _parse_checklist_index(raw, index_path, frame_sink=frame_sink,
+                                  original_record_out=original_record_out)
+
+
+def _parse_checklist_index(
+    raw: bytes, index_path: "Path", *,
+    frame_sink: "Callable[[str], None] | None" = None, original_record_out=None,
+) -> dict[str, Any]:
+    from core.json import loads
+
     try:
         index = loads(raw)
     except Exception as exc:  # noqa: BLE001 — intake containment boundary
@@ -437,10 +445,6 @@ def _read_shard_files(
     The declared byte size and sha256 are verified against the exact
     bytes read; any mismatch raises :class:`ChecklistIntegrityError`.
     """
-    import hashlib
-
-    from core.json import loads
-
     name = row["path"]
     declared = row["bytes"]
     data = (_read_file_hardened(
@@ -450,6 +454,15 @@ def _read_shard_files(
         shard_dir / name, declared, f"checklist shard {name}",
         original_record_out=original_record_out,
     ))
+    return _parse_shard_files(data, row)
+
+
+def _parse_shard_files(data: bytes, row: dict[str, Any]) -> list[Any]:
+    import hashlib
+
+    from core.json import loads
+
+    name, declared = row["path"], row["bytes"]
     if len(data) != declared:
         raise ChecklistIntegrityError(
             f"checklist shard {name}: {len(data)} bytes on disk, "
@@ -1284,6 +1297,32 @@ def _single_file_frame_gate(
         checklist_frame_mac.warn_demoted_frame(checklist_path, provenance, what)
     data.pop(checklist_frame_mac.FRAME_TOKEN_KEY, None)
     return True
+
+
+def decode_checklist_snapshot(
+    slot: "Path", raw: bytes, *, read_shard: "Callable[[str], bytes] | None" = None,
+) -> dict[str, Any]:
+    """Validate an inventory captured through the VM's pinned, bounded reads.
+
+    A regular slot supplies the document. A sharded slot supplies its index
+    and a reader relative to the same open directory. Only validated shard
+    names reach that reader. Use the usual frame and shard integrity rules
+    without resolving or reopening the source by pathname.
+    """
+    from core.json import loads
+
+    if read_shard is None:
+        data = loads(raw, max_bytes=_MAX_CHECKLIST_BYTES)
+        if not isinstance(data, dict) or not _single_file_frame_gate(data, slot, "snapshot"):
+            raise ChecklistIntegrityError("invalid checklist snapshot")
+        return data
+    if len(raw) > _MAX_CHECKLIST_INDEX_BYTES:
+        raise ChecklistIntegrityError("oversized checklist index")
+    index = _parse_checklist_index(raw, _sharded_index_path(slot))
+    files: list[Any] = []
+    for row in index["shards"]:
+        files.extend(_parse_shard_files(read_shard(row["path"]), row))
+    return {**index["meta"], "files": files}
 
 
 def read_checklist(

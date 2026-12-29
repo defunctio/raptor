@@ -40,6 +40,7 @@ HOST_FILES = RESERVED | {
     "pipeline-config-overrides.json", "parent-checklist-pointer.json",
     "selected-findings.json", "validate-postpass.json",
 }
+INVENTORY_FILES = frozenset({"checklist.json", "checklist"})
 MAX_CONNECTIONS = 32
 MAX_PENDING = 4 * 1024 * 1024
 # tag, connection number (zero outside the relay), payload length

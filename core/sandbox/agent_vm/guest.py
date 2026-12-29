@@ -104,6 +104,10 @@ def _stage(fd: int, job: dict) -> set[Path]:
         if output and path.is_relative_to(output):
             staged.add(path)
     if output:
+        if job["project_output"]:
+            # A first project run may rebuild an absent checklist. Neither
+            # that copy nor a newly sharded layout is a publishable report.
+            staged.update(output / name for name in wire.INVENTORY_FILES)
         _withhold_run_record(output)
         os.chown(output, _UID, _UID)
     if job["system_prompt"]:
@@ -118,7 +122,7 @@ def _export(fd: int, root: Path, staged: set[Path]) -> None:
     """Return new ordinary reports only. The host independently enforces policy."""
     for base, dirs, files, parent in os.fwalk(root, follow_symlinks=False):
         top = Path(base) == root
-        dirs[:] = [d for d in dirs if not d.startswith(".")
+        dirs[:] = [d for d in dirs if not d.startswith(".") and Path(base) / d not in staged
                    and not (top and d.casefold() in wire.HOST_FILES)]
         for name in files:
             path = Path(base) / name

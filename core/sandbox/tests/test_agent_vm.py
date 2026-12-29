@@ -321,6 +321,18 @@ def test_signing_key_directory_and_descendants_never_enter_guest(machine, monkey
     assert not machine.received and not machine.stopped
 
 
+def test_override_does_not_expose_default_models_config(machine, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    default = home / ".config" / "raptor"
+    default.mkdir(parents=True)
+    (default / "models.json").write_text("synthetic")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("RAPTOR_CONFIG", str(tmp_path / "other.json"))
+    with pytest.raises(SandboxSetupError, match="protected credential"):
+        machine.run(_READY + _DONE, context_dirs=(default,))
+    assert not machine.received and not machine.stopped
+
+
 def test_single_file_grant_copies_no_siblings(machine):
     target = machine.target / "file"
     (machine.target / "other").write_text("private")
@@ -345,6 +357,65 @@ def test_only_explicit_prior_run_is_staged(machine):
     assert sorted(body for tag, body in machine.received if tag == b"B") == [
         b"contents", b"included",
     ]
+
+
+@pytest.mark.parametrize("layout", ["single", "sharded", "absent"])
+def test_pinned_project_inventory_is_input_only(machine, tmp_path, monkeypatch, layout):
+    from core import inventory
+    from core.run import metadata, pin
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setattr(pin, "pin_project_dir", lambda run: tmp_path)
+    prior = tmp_path / "prior"
+    prior.mkdir()
+    doc = {"files": [{"path": "file"}], "target_path": str(machine.target)}
+    if layout != "absent":
+        if layout == "sharded":
+            monkeypatch.setattr(inventory, "_MAX_CHECKLIST_BYTES", 1)
+        inventory.save_checklist(tmp_path, doc)
+    for run in (machine.output, prior):
+        metadata._setup_checklist_symlink(run, target=str(machine.target))
+        assert (run / "checklist.json").readlink() == Path("../checklist.json")
+    (tmp_path / "private.md").write_text("unrelated")
+    reply = _READY + wire.frame(b"F", b"validation-report.md") + wire.frame(b"B", b"ok")
+    machine.run(reply + wire.frame(b"B") + _DONE, context_dirs=(prior,))
+    assert json.loads(machine.received[0][1])["project_output"] is True
+    contents = [body for tag, body in machine.received if tag == b"B" and body != b"contents"]
+    assert [json.loads(data) for data in contents] == ([] if layout == "absent" else [doc, doc])
+    assert (machine.output / "checklist.json").is_symlink()
+    assert (machine.output / "validation-report.md").read_text() == "ok"
+
+
+@pytest.mark.parametrize("case", [
+    "unregistered", "other-link", "redirect", "foreign", "corrupt", "tampered", "protected",
+])
+def test_unverified_project_checklist_cannot_reach_guest(machine, tmp_path, monkeypatch, case):
+    from core.run import pin
+
+    monkeypatch.setattr(pin, "pin_project_dir", lambda _: None if case == "unregistered" else tmp_path)
+    private = tmp_path / "private"
+    private.write_text('{"private":"synthetic"}')
+    slot = tmp_path / "checklist.json"
+    if case == "redirect":
+        slot.symlink_to(private)
+    elif case == "foreign":
+        slot.write_text(json.dumps({"target_path": str(tmp_path / "other")}))
+    elif case == "corrupt":
+        slot.write_text("not a checklist")
+    elif case == "tampered":
+        from core.inventory import checklist_frame_mac
+
+        monkeypatch.setattr(checklist_frame_mac, "frame_provenance",
+                            lambda *args: checklist_frame_mac.FRAME_TAMPERED)
+        slot.write_text('{"files":[]}')
+    else:
+        slot.write_bytes(private.read_bytes())
+        if case == "protected":
+            monkeypatch.setenv("RAPTOR_CONFIG", str(slot))
+    (machine.output / slot.name).symlink_to("../private" if case == "other-link" else "../checklist.json")
+    with pytest.raises(SandboxSetupError):
+        machine.run(_READY + _DONE)
+    assert not any(tag == b"G" or b"synthetic" in data for tag, data in machine.received)
 
 
 def test_wrong_handshake_gets_no_job(machine):

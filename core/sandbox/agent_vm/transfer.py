@@ -7,6 +7,7 @@ import stat
 import struct
 import unicodedata
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.source.beneath import open_dir_beneath
@@ -38,6 +39,7 @@ def protected_objects(paths: Iterable[Path]) -> frozenset[tuple[int, int]]:
     """
     from core.sandbox._protected_paths import legacy_config_to_hide
     from core.security.config_location import config_location, key_folder_locations
+
     paths = tuple(paths)
     denied: set[tuple[int, int]] = set()
     for location in (config_location(), *key_folder_locations()):
@@ -101,17 +103,122 @@ def _read_file(fd: int, info: os.stat_result, remaining: int) -> bytes:
     return data
 
 
+@dataclass
+class ProjectChecklists:
+    """Bounded, verified input prepared before starting a protected child."""
+
+    slots: dict[Path, tuple[os.stat_result, bytes] | None] = field(default_factory=dict)
+    sources: set[tuple[int, int]] = field(default_factory=set)
+    entries: int = 0
+
+
+def prepare_checklists(
+    roots: dict[Path, int], target: Path, denied: frozenset[tuple[int, int]], deadline: float,
+) -> ProjectChecklists:
+    """Recognize only RAPTOR's exact project link in declared run directories.
+
+    The link itself never authorizes a parent read. The project's registry
+    and the run's pin must independently agree on its containing directory.
+    """
+    from core.run.pin import pin_project_dir
+
+    approved = ProjectChecklists()
+    remaining = MAX_INPUT
+    for run, fd in roots.items():
+        if run == target:
+            continue
+        try:
+            info = os.stat("checklist.json", dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISLNK(info.st_mode):
+            continue
+        if os.readlink("checklist.json", dir_fd=fd) != "../checklist.json":
+            raise wire.ProtocolError("unrecognized VM checklist link")
+        project = pin_project_dir(run)
+        if project is None or project.resolve(strict=True) != run.parent:
+            raise wire.ProtocolError("unverified VM project inventory")
+        slot = _project_inventory(run, fd, target, denied, remaining, approved, deadline)
+        if slot is not None:
+            if len(slot[1]) > min(wire.MAX_FILE, remaining):
+                raise wire.ProtocolError("VM project inventory exceeds snapshot budget")
+            remaining -= len(slot[1])
+        approved.slots[run] = slot
+    return approved
+
+
+def _project_inventory(
+    run: Path, fd: int, target: Path, denied: frozenset[tuple[int, int]],
+    remaining: int, approved: ProjectChecklists, deadline: float,
+) -> tuple[os.stat_result, bytes] | None:
+    """Read the pinned project slot only. Never walk the project as a grant."""
+    from core.inventory import CHECKLIST_DIR_NAME, CHECKLIST_INDEX_NAME, decode_checklist_snapshot
+    from core.json import dumps_artifact
+
+    slot = run.parent / "checklist.json"
+    denied |= protected_objects([slot, run.parent / CHECKLIST_DIR_NAME])
+    left = min(wire.MAX_FILE, remaining)
+    device = os.fstat(fd).st_dev
+
+    def read(directory: int, name: str) -> tuple[os.stat_result, bytes]:
+        nonlocal left
+        wire.remaining(deadline)
+        approved.entries += 1
+        if approved.entries > MAX_ENTRIES:
+            raise wire.ProtocolError("VM input entry limit exceeded")
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        check_identity(info, denied)
+        approved.sources.add((info.st_dev, info.st_ino))
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_dev != device:
+            raise wire.ProtocolError("unsafe VM project inventory")
+        data = _read_file(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                  dir_fd=directory), info, left)
+        left -= len(data)
+        return info, data
+
+    with owned_fd(open_dir_beneath(Path("/"), run.parent.relative_to("/"))) as parent:
+        if not os.path.samestat(os.fstat(fd), os.stat(run.name, dir_fd=parent, follow_symlinks=False)):
+            raise wire.ProtocolError("VM project run directory changed")
+        try:
+            shards = os.open(CHECKLIST_DIR_NAME, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                             dir_fd=parent)
+        except FileNotFoundError:
+            try:
+                info, raw = read(parent, slot.name)
+            except FileNotFoundError:
+                # A first run can have the project link before its inventory
+                # has been built. The slot is still owned by the host.
+                return None
+            document = decode_checklist_snapshot(slot, raw)
+        else:
+            with owned_fd(shards):
+                check_identity(os.fstat(shards), denied)
+                info, raw = read(shards, CHECKLIST_INDEX_NAME)
+                document = decode_checklist_snapshot(
+                    slot, raw, read_shard=lambda name: read(shards, name)[1],
+                )
+    recorded = document.get("target_path")
+    if isinstance(recorded, str) and Path(recorded).is_absolute() and Path(recorded).resolve() != target:
+        raise wire.ProtocolError("VM inventory belongs to a different target")
+    return info, dumps_artifact(document, indent=None).encode()
+
+
 def snapshot(
     roots: dict[Path, int], send: Callable[[bytes, bytes], None], *,
     exclude: set[Path], deadline: float,
     denied: frozenset[tuple[int, int]] = frozenset(),
+    projects: ProjectChecklists | None = None,
 ) -> None:
     """Do not follow links or open special files, even under concurrent swaps."""
     # Retain the pre-boot identities as well as any locations that changed
     # during boot. A credential rename must never make the old object public.
     denied |= protected_objects(roots)
+    if projects is None:
+        projects = ProjectChecklists()
+    if not projects.sources.isdisjoint(denied):
+        raise wire.ProtocolError("VM inventory reaches a protected credential object")
     remaining = MAX_INPUT
-    entries = MAX_ENTRIES
+    entries = MAX_ENTRIES - projects.entries
 
     def emit(path: Path, info: os.stat_result, data: bytes) -> None:
         nonlocal remaining
@@ -147,6 +254,8 @@ def snapshot(
             for child in children:
                 count()
                 path = base / child.name
+                if not depth and base in projects.slots and child.name.casefold() in wire.INVENTORY_FILES:
+                    continue
                 if _skip(child.name) or path in exclude or path in roots:
                     continue
                 info = child.stat(follow_symlinks=False)
@@ -175,6 +284,9 @@ def snapshot(
             count()
             emit(root, info, _read_file(os.dup(fd), info, remaining))
         else:
+            inventory = projects.slots.get(root)
+            if inventory is not None:
+                emit(root / "checklist.json", *inventory)
             visit(root, fd, info.st_dev, 0)
     send(b"F", b"")
 
@@ -201,8 +313,9 @@ def _name_key(path: Path) -> str:
 class Result:
     """Treat even root in the guest as hostile. No archive extraction on the host."""
 
-    def __init__(self, *, allow_reports: bool) -> None:
+    def __init__(self, *, allow_reports: bool, project_output: bool = False) -> None:
         self.allow_reports = allow_reports
+        self.project_output = project_output
         self.stdout = bytearray()
         self.stderr = bytearray()
         self.status: int | None = None
@@ -231,6 +344,8 @@ class Result:
             stream.extend(data)
         elif tag == b"F" and self.allow_reports:
             path = _report_path(data)
+            if self.project_output and path.parts[0].casefold() in wire.INVENTORY_FILES:
+                raise wire.ProtocolError("refused VM project inventory write")
             key = _name_key(path)
             if key in self._names or len(self._names) >= MAX_REPORTS:
                 raise wire.ProtocolError("duplicate or excessive VM reports")

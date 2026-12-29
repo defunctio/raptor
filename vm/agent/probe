@@ -21,6 +21,13 @@ def main():
         assert record.stat().st_dev != here.stat().st_dev
         assert os.statvfs(record).f_flag & os.ST_RDONLY
         (here / "sandbox-activity.txt").write_text("guest-only evidence")
+        inventory = here / "checklist.json"
+        assert not inventory.is_symlink() and not os.access(inventory, os.W_OK)
+        assert json.loads(inventory.read_text())["files"] == [{"path": "source.txt"}]
+        # Helpers may replace the guest copy during a local rebuild.
+        rebuilt = here / "rebuilt.json"
+        rebuilt.write_text('{"files":[]}')
+        rebuilt.replace(inventory)
     system = Path(sys.argv[sys.argv.index("--system-prompt-file") + 1])
     checks = {
         "uid": os.geteuid(),

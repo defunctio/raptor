@@ -140,6 +140,37 @@ def test_validation_finalizer_evidence_does_not_drop_valid_reports(tmp_path, mon
     assert (out / "validation-report.md").read_text() == "complete"
 
 
+def test_project_checklist_rebuild_never_collides_with_reports(tmp_path, monkeypatch):
+    from core.sandbox.agent_vm import guest
+
+    root = tmp_path / "work"
+    host = tmp_path / "run"
+    host.mkdir()
+    (host / "checklist.json").symlink_to("../checklist.json")
+    monkeypatch.setattr(guest, "_withhold_run_record", lambda output: None)
+    monkeypatch.setattr(guest.os, "chown", lambda *args: None)
+    monkeypatch.setattr(guest, "_expect", lambda *args: b"")
+    staged = guest._stage(-1, {
+        "roots": [str(root)], "output": str(root), "system_prompt": None,
+        "file_target": None, "project_output": True,
+    })
+    (root / "checklist.json").write_text("rebuilt")
+    (root / "checklist").mkdir()
+    (root / "checklist" / "index.json").write_text("rebuilt")
+    (root / "validation-report.md").write_text("ok")
+    result = transfer.Result(allow_reports=True, project_output=True)
+    monkeypatch.setattr(guest, "_send", lambda fd, tag, data=b"": result.receive(tag, data))
+    guest._export(-1, root, staged)
+    result.receive(b"R", bytes(4))
+    with owned_fd(transfer.open_root(host)) as fd:
+        result.publish(fd)
+    assert (host / "validation-report.md").read_text() == "ok"
+    assert (host / "checklist.json").is_symlink() and not (host / "checklist").exists()
+    for name in (b"checklist.json", b"Checklist/index.json"):
+        with pytest.raises(wire.ProtocolError, match="inventory"):
+            transfer.Result(allow_reports=True, project_output=True).receive(b"F", name)
+
+
 @pytest.mark.parametrize("limit", ["MAX_INPUT", "MAX_ENTRIES"])
 def test_snapshot_caps_aggregate_input(tmp_path, monkeypatch, limit):
     (tmp_path / "a").write_bytes(b"a")
