@@ -1103,7 +1103,7 @@ def orchestrate(
 
     if llm_config and llm_config.primary_model:
         # External LLM: dispatch via generate_structured/generate
-        from core.llm.client import LLMClient
+        from packages.llm_analysis import LLMClient
         client = LLMClient(llm_config)
         if rank_cost:
             # Pre-charge the rank spend against this client's budget:

@@ -180,7 +180,7 @@ class TestCanaryProbeConcurrency:
                 error=f"probe failed for {model.model_name}",
             )
 
-        with patch("core.llm.client.LLMClient"), patch(
+        with patch("packages.llm_analysis.LLMClient"), patch(
             "core.security.envelope_probe.probe_envelope_compatibility",
             side_effect=_fake_probe,
         ):

@@ -241,7 +241,9 @@ class TestOrchestrate:
             return SimpleNamespace(cost=0, tokens_used=0, duration=0,
                                    model=model.model_name, resolved_model=None, **payload)
 
-        with patch("core.llm.client.LLMClient") as client_cls, \
+        # Patching the global LLMClient class can corrupt transcript
+        # subclasses defined during the orchestrator's first lazy import.
+        with patch("packages.llm_analysis.LLMClient") as client_cls, \
              patch("core.security.envelope_probe.probe_envelope_compatibility",
                    return_value=probe), \
              patch("packages.llm_analysis.prefilter.make_prefilter_fn", return_value=None), \
@@ -1079,7 +1081,7 @@ class TestWeakenedDefenses:
 
         with patch("core.llm.config.resolve_model_roles",
                    return_value=role_res), \
-             patch("core.llm.client.LLMClient") as mock_cls, \
+             patch("packages.llm_analysis.LLMClient") as mock_cls, \
              patch("packages.llm_analysis.dispatch.dispatch_task",
                    side_effect=mock_dispatch_task), \
              patch("core.security.envelope_probe.probe_envelope_compatibility",
@@ -1164,7 +1166,7 @@ class TestWeakenedDefenses:
 
         with patch("core.llm.config.resolve_model_roles",
                    return_value=role_res), \
-             patch("core.llm.client.LLMClient") as mock_cls, \
+             patch("packages.llm_analysis.LLMClient") as mock_cls, \
              patch("packages.llm_analysis.dispatch.dispatch_task",
                    side_effect=mock_dispatch_task), \
              patch("core.security.envelope_probe.probe_envelope_compatibility",
