@@ -1180,7 +1180,9 @@ def orchestrate(
             return None
 
         from core.llm.cc_agent import GUEST_AGENT
+        from core.llm.litellm_migration import require_migrated
         from core.sandbox import check_agent_vm_available
+        require_migrated()
         if not check_agent_vm_available():
             print("\n  ✗ Agent VM unavailable — see docs/agent-vm.md", file=sys.stderr)
             return None
@@ -1394,7 +1396,9 @@ def orchestrate(
             and analysis_results
             and all("error" in r for r in analysis_results)):
         from core.llm.cc_agent import GUEST_AGENT
+        from core.llm.litellm_migration import require_migrated
         from core.sandbox import check_agent_vm_available
+        require_migrated()
         if not block_cc_dispatch and check_agent_vm_available():
             print("\n  ⚠️  All external LLM calls failed — falling back to Claude Code", file=sys.stderr)
             dispatch_mode = "cc_fallback"

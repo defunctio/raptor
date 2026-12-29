@@ -64,6 +64,22 @@ class _CredentialConfigurationError(RuntimeError):
     """A safe operator message with no provider or socket response bytes."""
 
 
+@dataclass
+class AgentSpend:
+    """One dispatch's host ledger, available even if the VM times out."""
+
+    dispatcher_usd: float = 0.0
+
+    def reconcile(self, reported_usd: float = 0.0) -> float:
+        from core.llm.dispatcher.client import reconcile_child_spend
+
+        try:
+            return reconcile_child_spend(self.dispatcher_usd, reported_usd)
+        except OverflowError:
+            # Unrepresentable CLI metadata must not erase a real booking.
+            return self.dispatcher_usd
+
+
 def _setup_cc_proxy_credentials(
     budget_usd: str, timeout_s: int, caller_label: str,
 ) -> _CCProxyCredentials:
@@ -92,11 +108,11 @@ def _setup_cc_proxy_credentials(
 
 def _settle_cc_proxy_credentials(
     creds: _CCProxyCredentials, run_dir: Path | None, log_label: str,
-) -> None:
-    """Reconcile the dispatcher ledger and revoke even on failed spend reads."""
+) -> float:
+    """Retain the host booking and revoke even on failed spend reads."""
+    from core.llm.cost import sanitize_cost
     from core.llm.dispatcher.client import (
         child_token_spend,
-        reconcile_child_spend,
         revoke_child_token,
     )
     spend: dict = {}
@@ -109,13 +125,11 @@ def _settle_cc_proxy_credentials(
             revoke_child_token(creds.token_id)
         except (RuntimeError, OSError):
             logger.warning("%s could not revoke the child token", log_label)
-    reconciled = reconcile_child_spend(
-        spend.get("spent_usd") or 0.0, 0.0,
-    )
+    booked = sanitize_cost(spend.get("spent_usd"))
     logger.info(
         "%s: credential-proxy spend $%.4f of $%.2f budget "
         "(%s requests, token %s)",
-        log_label, reconciled, creds.budget_usd,
+        log_label, booked, creds.budget_usd,
         spend.get("requests_made", "?"), creds.token_id,
     )
     if run_dir is not None:
@@ -124,8 +138,10 @@ def _settle_cc_proxy_credentials(
             save_json(run_dir / "cc-proxy-spend.json", {
                 "token_id": creds.token_id,
                 "budget_usd": creds.budget_usd,
-                "dispatcher_spent_usd": spend.get("spent_usd", 0.0),
-                "reconciled_usd": reconciled,
+                "dispatcher_spent_usd": booked,
+                # Skills use plain output. Reviewers reconcile the envelope
+                # separately and never share a per-run spend file.
+                "reconciled_usd": booked,
                 "requests_made": spend.get("requests_made", 0),
                 "unpriced_requests": spend.get("unpriced_requests", 0),
                 "last_model": spend.get("last_model"),
@@ -133,6 +149,7 @@ def _settle_cc_proxy_credentials(
             })
         except OSError:
             logger.warning("%s could not write the child spend ledger", log_label)
+    return booked
 
 
 def _guest_env(creds: _CCProxyCredentials | None, *, skill: bool) -> dict[str, str]:
@@ -168,16 +185,21 @@ def run_cc_agent(
     config: CCDispatchConfig, *, prompt: str, target: Path, caller_label: str,
     recheck: Callable[[], bool], output: Path | None = None,
     context_dirs: Sequence[Path] = (), events_output: Path | None = None,
+    ledger: AgentSpend | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Keep host credentials, provider policy and the VM's lifetime together."""
     from core.llm.cc_adapter import build_cc_command, cc_transport_disabled
     from core.llm.cc_proxy_hosts import proxy_hosts_for_cc_dispatch
+    from core.llm.litellm_migration import require_migrated
     from core.sandbox import run_agent_vm
 
     if config.claude_bin != GUEST_AGENT or not config.strict_mcp:
         raise SandboxSetupError("Delegations require the guest CLI and strict MCP configuration")
     if cc_transport_disabled() or os.environ.get("RAPTOR_NO_CLAUDE"):
         raise SandboxSetupError("Claude Code delegation is disabled")
+    # Check again at the shared boundary, including direct calls and a
+    # configuration change since the orchestrator selected its provider.
+    require_migrated()
     mode = _cc_credential_mode()
     creds = None
     try:
@@ -202,6 +224,8 @@ def run_cc_agent(
     finally:
         if creds is not None:
             try:
-                _settle_cc_proxy_credentials(creds, output, caller_label)
+                booked = _settle_cc_proxy_credentials(creds, output, caller_label)
+                if ledger is not None:
+                    ledger.dispatcher_usd = booked
             except Exception:
                 logger.warning("%s: credential-proxy settlement failed", caller_label)

@@ -304,6 +304,18 @@ class TestOrchestrate:
         assert result is not None
         assert result["mode"] == "orchestrated"
 
+    def test_migration_blocks_vm_selection(self, tmp_path, monkeypatch):
+        from core.llm import litellm_migration as migration
+
+        report_path = tmp_path / "report.json"
+        report_path.write_text(json.dumps(_make_prep_report()))
+        monkeypatch.setattr(migration, "migration_required", lambda: "migration pending")
+        with (patch.dict(os.environ, {"RAPTOR_DIR": os.environ["RAPTOR_DIR"]}, clear=True),
+              patch("core.sandbox.check_agent_vm_available", return_value=True) as available,
+              pytest.raises(migration.ModelsConfigMigrationRequired)):
+            orchestrate(prep_report_path=report_path, repo_path=tmp_path, out_dir=tmp_path / "orch")
+        available.assert_not_called()
+
     def test_no_claude_binary(self, tmp_path):
         """No agent VM -> returns None with warning."""
         report = _make_prep_report()

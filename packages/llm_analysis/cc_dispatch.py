@@ -21,8 +21,8 @@ from core.llm.cc_adapter import (
     parse_cc_freeform,
     parse_cc_structured,
 )
-from core.llm.cc_agent import GUEST_AGENT, run_cc_agent
-from core.llm.cost import sanitize_cost, sanitize_iterations
+from core.llm.cc_agent import GUEST_AGENT, AgentSpend, run_cc_agent
+from core.llm.cost import sanitize_iterations
 from core.security.log_sanitisation import (
     escape_nonprintable,
     sanitise_for_terminal,
@@ -35,6 +35,15 @@ logger = logging.getLogger(__name__)
 
 CC_TIMEOUT = 300  # 5 minutes per finding
 CC_BUDGET_PER_FINDING = "1.00"  # string — passed as CLI arg to --max-budget-usd
+
+
+def _envelope_usage(stdout, stderr, ledger: AgentSpend) -> tuple[dict, float]:
+    """Only the CLI envelope and host token ledger can supply usage."""
+    try:
+        metadata = parse_cc_freeform(stdout or "", stderr or "")
+    except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        metadata = {}
+    return metadata, ledger.reconcile(metadata.get("cost_usd", 0))
 
 
 def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
@@ -117,6 +126,7 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
         system_prompt=system_prompt,
     )
 
+    ledger = AgentSpend()
     try:
         from core.security.cc_trust import open_cc_trust_check
         with open_cc_trust_check(str(target)) as held:
@@ -124,18 +134,22 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
                 return DispatchResult(result={"error": "cc_trust blocked dispatch (untrusted target)"})
             proc = run_cc_agent(
                 config, prompt=prompt, target=target, caller_label="claude-sub-agent",
-                events_output=Path(out_dir).resolve(), recheck=held.recheck,
+                events_output=Path(out_dir).resolve(), recheck=held.recheck, ledger=ledger,
             )
-    except subprocess.TimeoutExpired:
-        return DispatchResult(result={"error": f"timeout after {timeout}s"})
+    except subprocess.TimeoutExpired as e:
+        _, cost = _envelope_usage(e.stdout, "", ledger)
+        return DispatchResult(result={"error": f"timeout after {timeout}s"}, cost=cost)
     except (FileNotFoundError, PermissionError) as e:
-        return DispatchResult(result={"error": f"sandbox-launch failure: {e!r}"})
+        return DispatchResult(result={"error": f"sandbox-launch failure: {e!r}"},
+                              cost=ledger.reconcile())
     except OSError as e:
         # Catch-all for low-level OS failures (resource exhaustion,
         # ENOENT on a sandbox-internal path) — these are recoverable
         # at the per-finding level even when persistent.
-        return DispatchResult(result={"error": f"OS error invoking sandbox: {e!r}"})
+        return DispatchResult(result={"error": f"OS error invoking sandbox: {e!r}"},
+                              cost=ledger.reconcile())
 
+    metadata, cost = _envelope_usage(proc.stdout, proc.stderr, ledger)
     if proc.returncode != 0:
         # Redact + defang stderr before embedding into the error
         # message — the CC child's env carries minted AWS session
@@ -151,15 +165,6 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
         result = {"error": f"exit code {proc.returncode}: {stderr_excerpt}"}
         write_debug(out_dir, f"dispatch_{_debug_tag}", proc.stdout,
                     proc.stderr, result)
-        # Read only outer-envelope usage, never fields from failed analysis.
-        try:
-            metadata = parse_cc_freeform(proc.stdout, proc.stderr)
-        except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
-            metadata = {}
-        try:
-            cost = sanitize_cost(metadata.get("cost_usd", 0))
-        except OverflowError:
-            cost = 0.0
         model = metadata.get("analysed_by", "")
         return DispatchResult(
             result=result, cost=cost,
@@ -180,26 +185,17 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
             parsed = parse_cc_structured(proc.stdout, proc.stderr, "unknown")
         else:
             parsed = parse_cc_freeform(proc.stdout, proc.stderr)
-    except (ValueError, KeyError, TypeError) as e:
+    except (ValueError, KeyError, TypeError, RecursionError, OverflowError) as e:
         result = {"error": f"parse failure: {e!r}"}
         write_debug(out_dir, f"dispatch_parse_{_debug_tag}", proc.stdout,
                     proc.stderr, result)
-        return DispatchResult(result=result)
+        return DispatchResult(result=result, cost=cost)
 
     # Analysis fields cannot supply transport usage or model attribution.
     for key in ("cost_usd", "_tokens", "analysed_by", "duration_seconds"):
         parsed.pop(key, None)
-    try:
-        metadata = parse_cc_freeform(proc.stdout, proc.stderr)
-    except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
-        metadata = {}
     if "error" in metadata:
         parsed = {"error": metadata["error"]}
-    try:
-        cost = sanitize_cost(metadata.get("cost_usd", 0))
-    except OverflowError:
-        # Unrepresentable integer metadata follows the malformed-cost policy.
-        cost = 0.0
     tokens = sanitize_iterations(metadata.get("_tokens", 0))
     model = metadata.get("analysed_by", "claude-code")
     duration = metadata.get("duration_seconds", 0)

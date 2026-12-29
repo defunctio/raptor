@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -84,6 +86,61 @@ def test_review_gets_only_target_and_ephemeral_scratch(captured_helper_kwargs, t
     assert "readable_paths" not in kwargs
     assert str(output) not in cmd and "/host/untrusted" not in cmd
     assert "HOME" not in kwargs["env"] and "RAPTOR_DIR" not in kwargs["env"]
+
+
+@pytest.mark.parametrize("mode", ["env", "proxy"])
+def test_pending_migration_stops_direct_review_before_credentials(
+    mode, tmp_path, monkeypatch, captured_helper_kwargs,
+):
+    from core.llm import cc_agent, litellm_migration as migration
+
+    old = tmp_path / "legacy.yaml"
+    old.write_text("model_list: []")
+    monkeypatch.setattr(migration, "legacy_config_path", lambda: old)
+    monkeypatch.setattr(migration, "_models_config_path", lambda: tmp_path / "missing.json")
+    monkeypatch.setenv("RAPTOR_CC_CREDENTIAL_MODE", mode)
+    with (patch.object(cc_agent, "_setup_cc_proxy_credentials") as mint,
+          patch.object(cc_agent, "_guest_env") as env,
+          pytest.raises(migration.ModelsConfigMigrationRequired)):
+        invoke_cc_simple("review", None, tmp_path, "ignored", tmp_path)
+    mint.assert_not_called()
+    env.assert_not_called()
+    assert not captured_helper_kwargs
+
+
+@pytest.mark.parametrize(("outcome", "reported", "expected"), [
+    ("success", 0.1, 0.25), ("success", 0.4, 0.4), ("success", 10**400, 0.25),
+    ("failed", 0.1, 0.25), ("failed", 0.4, 0.4), ("malformed", None, 0.25),
+    ("timeout", None, 0.25), ("timeout", 0.4, 0.4), ("transfer", None, 0.25),
+])
+def test_reviewer_reconciles_metered_cost_on_all_exits(
+    tmp_path, monkeypatch, outcome, reported, expected,
+):
+    from core.llm import cc_agent
+    from core.llm.dispatcher import client
+
+    monkeypatch.setenv("RAPTOR_CC_CREDENTIAL_MODE", "proxy")
+    creds = cc_agent._CCProxyCredentials("synthetic", "local-id", tmp_path / "unused", 1.0)
+    stdout = json.dumps({"total_cost_usd": reported, "result": "ok"})
+
+    def run(*args, **kwargs):
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired([], 5, output=stdout.encode() if reported else b"partial")
+        if outcome == "transfer":
+            raise OSError("failed transfer")
+        if outcome == "malformed":
+            return subprocess.CompletedProcess([], 0, json.dumps({"duration_ms": 10**400}), "")
+        return subprocess.CompletedProcess([], int(outcome == "failed"), stdout, "")
+
+    with (patch.object(cc_agent, "_setup_cc_proxy_credentials", return_value=creds),
+          patch.object(client, "child_token_spend", return_value={"spent_usd": 0.25}),
+          patch.object(client, "revoke_child_token") as revoke,
+          patch("core.sandbox.run_agent_vm", side_effect=run)):
+        result = invoke_cc_simple("review", None, tmp_path, "ignored", tmp_path)
+    assert result.cost == expected
+    assert ("error" in result.result) == (outcome != "success")
+    revoke.assert_called_once_with(creds.token_id)
+    assert not (tmp_path / "cc-proxy-spend.json").exists()
 
 
 def test_untrusted_repo_cannot_reach_vm(captured_helper_kwargs, tmp_path, monkeypatch):
