@@ -7,9 +7,11 @@ import json
 import math
 import os
 import shutil
+import signal
 import socket
 import stat
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
@@ -66,21 +68,29 @@ def _boot(vm: AgentVM) -> Iterator[socket.socket]:
     """Own the VM through every exit, including partial setup and interrupts."""
     host, child = socket.socketpair()
     with host, child:
+        supervisor = Path(__file__).with_name("supervise.py").resolve(strict=True)
         proc = subprocess.Popen(
-            _command(vm), cwd="/", close_fds=True, start_new_session=True,
+            [sys.executable, "-I", "-S", "-B", str(supervisor), str(os.getpid()), *_command(vm)],
+            cwd="/", close_fds=True, start_new_session=True,
             env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LANG": "C"},
-            stdin=child.fileno(), stdout=child.fileno(), stderr=subprocess.DEVNULL,
+            stdin=subprocess.PIPE, stdout=child.fileno(), stderr=subprocess.DEVNULL,
         )
         try:
             child.close()
             yield host
         finally:
-            # Nothing in this job, including a daemonised descendant in the
-            # guest, can survive destruction of its sole machine.
             try:
-                proc.kill()
-            finally:
+                assert proc.stdin is not None
+                proc.stdin.close()
+                proc.wait(timeout=5)
+            except BaseException:
+                # Even a wedged supervisor cannot hold teardown open. Only
+                # this job's private process group can receive the signal.
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
+                raise
 
 
 @contextlib.contextmanager

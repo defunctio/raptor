@@ -1,9 +1,13 @@
 """Admission, handoff, wire limits and teardown without a host hypervisor."""
 
+import fcntl
 import json
 import os
+import select
+import signal
 import socket
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -128,23 +132,94 @@ def test_no_host_agent_or_unsafe_launch_arguments(image):
 def test_vm_process_is_closed_on_interrupt_without_inheriting_host(image, monkeypatch):
     vm = config.AgentVM.discover()
     spawn = Mock()
-    monkeypatch.setattr(runner, "subprocess", SimpleNamespace(Popen=spawn, DEVNULL=subprocess.DEVNULL))
+    monkeypatch.setattr(runner, "subprocess", SimpleNamespace(
+        Popen=spawn, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE,
+    ))
     with pytest.raises(KeyboardInterrupt), runner._boot(vm) as sock:
         assert sock.fileno() >= 0
         raise KeyboardInterrupt
     args, kwargs = spawn.call_args
     cmd, = args
-    assert cmd[0] == str(vm.qemu)
+    assert cmd[:4] == [sys.executable, "-I", "-S", "-B"]
+    assert Path(cmd[4]).name == "supervise.py"
+    assert cmd[5:7] == [str(os.getpid()), str(vm.qemu)]
     assert "-nodefaults" in cmd and "-no-user-config" in cmd
     for name in ("-nic", "-monitor", "-display", "-serial"):
         assert cmd[cmd.index(name) + 1] == "none"
     assert not {"-net", "-netdev", "-drive", "-virtfs", "-fsdev", "-qmp"}.intersection(cmd)
     assert kwargs["cwd"] == "/" and kwargs["close_fds"] and kwargs["start_new_session"]
     assert set(kwargs["env"]) == {"PATH", "HOME", "LANG"}
-    assert kwargs["stdin"] == kwargs["stdout"]
-    spawn.return_value.kill.assert_called_once()
-    spawn.return_value.wait.assert_called_once()
+    assert kwargs["stdin"] == subprocess.PIPE and kwargs["stdout"] >= 0
+    spawn.return_value.stdin.close.assert_called_once()
+    spawn.return_value.wait.assert_called_once_with(timeout=5)
     assert sock.fileno() == -1
+
+
+@pytest.mark.parametrize("group", [True, False])
+def test_forced_worker_death_stops_unresponsive_machine(tmp_path, group):
+    # The stand-in holds a kernel lock and ignores channel EOF. A released
+    # lock proves that the machine actually exited, even on a host whose
+    # init does not reap orphan zombies promptly.
+    stand_in = """
+import fcntl, os, sys, time
+with open(sys.argv[1], "rb") as lease:
+    fcntl.flock(lease, fcntl.LOCK_EX)
+    os.write(1, b"!")
+    time.sleep(15)
+"""
+    worker = """
+import sys, time
+from core.sandbox.agent_vm import runner
+runner._command = lambda vm: [sys.executable, "-I", "-S", "-c", *sys.argv[1:]]
+with runner._boot(None) as channel:
+    channel.settimeout(10)
+    assert channel.recv(1) == b"!"
+    print("ready", flush=True)
+    time.sleep(15)
+"""
+    lease = tmp_path / "lease"
+    lease.touch()
+    with (lease.open("rb") as observer,
+          subprocess.Popen([sys.executable, "-c", worker, stand_in, str(lease)],
+                           start_new_session=True, stdout=subprocess.PIPE) as owner):
+        try:
+            assert select.select([owner.stdout], [], [], 15)[0]
+            assert owner.stdout.readline() == b"ready\n"
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(observer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if group:
+                os.killpg(owner.pid, signal.SIGKILL)
+            else:
+                owner.kill()
+            assert owner.wait(timeout=5) == -signal.SIGKILL
+            deadline = time.monotonic() + 4
+            while True:
+                try:
+                    fcntl.flock(observer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        pytest.fail("machine survived forced worker termination")
+                    time.sleep(0.02)
+        finally:
+            if owner.poll() is None:
+                owner.kill()
+
+
+def test_stalled_supervisor_triggers_private_group_cleanup(image, monkeypatch):
+    spawn = Mock()
+    proc = spawn.return_value
+    proc.returncode = None
+    proc.wait.side_effect = [subprocess.TimeoutExpired([], 5), 0]
+    kill_group = Mock()
+    monkeypatch.setattr(runner, "subprocess", SimpleNamespace(
+        Popen=spawn, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE,
+    ))
+    monkeypatch.setattr(runner, "os", SimpleNamespace(getpid=os.getpid, killpg=kill_group))
+    with pytest.raises(subprocess.TimeoutExpired), runner._boot(config.AgentVM.discover()):
+        pass
+    kill_group.assert_called_once_with(proc.pid, signal.SIGKILL)
+    assert proc.wait.call_count == 2
 
 
 @pytest.fixture
