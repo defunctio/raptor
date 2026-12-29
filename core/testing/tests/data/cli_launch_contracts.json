@@ -394,7 +394,7 @@
     "core/llm/tests/conftest.py": "e4cc140039f5e772c20e97e30d7330bc2c9e05e27de83a352f0ea7dc304f127e",
     "core/llm/tests/test_ask_isolation.py": "3f2ccc3f30f52c4409b3bcdd05a6d267d93bb41b620716290f02155981c0d945",
     "core/llm/tests/test_cache_key_after_launch.py": "a4e2c6067302d0e946214d447d3a1b63b130ed7d287f7d964ea882e86683d0ba",
-    "core/llm/tests/test_cc_adapter.py": "40746f5ad057ed978d82cda02c5e622c7a01ff1bced575ce1176a643d31e1c28",
+    "core/llm/tests/test_cc_adapter.py": "f2d88e39dd2063de375bc0078a74867dfdf56c0f10ad1ff2a512ff466a88a505",
     "core/llm/tests/test_cc_streaming_pipes.py": "94ca544103e51618633ef0c46c79124e5a72ec66468a68d5e4f9bbf0d1a66b3b",
     "core/llm/tests/test_client_thread_ownership.py": "39b6fd1a808766189bc09ea9d5a886337035a520adbe4fd8a5b2385848eb3532",
     "core/llm/tests/test_dispatcher_child_cleanup.py": "785ca2e0ee6283964a4af5efe10c098dac133ecd6543d01d9a4d1515397fb313",

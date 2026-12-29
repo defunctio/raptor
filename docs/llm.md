@@ -145,7 +145,7 @@ cache TTL is minutes).
 #### Security posture
 
 Pure-LLM children run with all internal tools disabled
-(`--allowed-tools ""`), zero MCP servers (`--strict-mcp-config` with
+(`--tools ""` and `--allowed-tools ""`), zero MCP servers (`--strict-mcp-config` with
 an empty config), no session persistence, a sanitised environment
 (safe-env baseline + backend auth families only), and a private
 mode-0700 neutral working directory — which also means no project

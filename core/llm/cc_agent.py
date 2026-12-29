@@ -183,9 +183,6 @@ def run_cc_agent(
         # Keep the system role separate. Only the guest creates the prompt
         # file, in RAM. Neither prompt goes on the hypervisor command line.
         cmd = build_cc_command(config, system_prompt_file=PROMPT)
-        # --allowed-tools pre-approves tool use. Explicitly bound the set
-        # of available tools too, including for a read-only job.
-        cmd.extend(["--tools", config.tools])
         return run_agent_vm(
             cmd, target=target, prompt=prompt, system_prompt=config.system_prompt,
             timeout=config.timeout_s, output=output, context_dirs=context_dirs,

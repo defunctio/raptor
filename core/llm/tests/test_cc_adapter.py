@@ -52,6 +52,7 @@ class TestBuildCCCommand:
         assert "-p" in cmd
         assert "--no-session-persistence" in cmd
         assert cmd[cmd.index("--allowed-tools") + 1] == "Read,Grep,Glob"
+        assert cmd[cmd.index("--tools") + 1] == "Read,Grep,Glob"
         assert cmd[cmd.index("--max-budget-usd") + 1] == "1.00"
         assert "--output-format" in cmd
         # gh #549: strict_mcp defaults to True so sub-agents don't

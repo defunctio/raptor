@@ -223,10 +223,9 @@ def cc_subprocess_env(
     mandatory-egress-proxy hosts the CLI has no route to any backend
     without it.
 
-    ONLY for the ``claude`` CLI used as a pure-LLM substrate (internal
-    tools disabled via ``--allowed-tools ""``). Do NOT reuse for
-    children that execute target-repo code: get_safe_env()'s whole
-    point is that untrusted children never see cloud credentials.
+    Pass this environment directly only to tool-free host model calls
+    (``--tools ""``). The VM launcher applies a second allowlist before
+    giving a delegated agent access to the selected credential route.
     """
     import os
 
@@ -670,7 +669,9 @@ def build_cc_command(
         cmd.extend(["--resume", config.session_id])
     if not config.persist_session:
         cmd.append("--no-session-persistence")
-    cmd.extend(["--allowed-tools", config.tools])
+    # --allowed-tools only pre-approves calls. Bound the actual built-ins
+    # as well. An empty set keeps host model calls tool-free.
+    cmd.extend(["--tools", config.tools, "--allowed-tools", config.tools])
     cmd.extend(["--max-budget-usd", config.budget_usd])
     if config.model:
         cmd.extend(["--model", config.model])
