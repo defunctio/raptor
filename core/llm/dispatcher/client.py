@@ -793,10 +793,15 @@ def child_token_spend(
     *,
     socket_path: str | None = None,
     token: str | None = None,
+    wait_for_settlement: bool = False,
 ) -> dict:
-    """Read a child token's spend/limits snapshot by its public id."""
+    """Read a snapshot, optionally waiting for revoked tokens to drain.
+
+    The dispatcher bounds the wait. Check requests_in_flight before
+    treating the result as final.
+    """
     return _child_admin_request(
-        "spend", {"token_id": token_id},
+        "spend", {"token_id": token_id, "wait_for_settlement": wait_for_settlement},
         socket_path=socket_path, token=token,
     )
 

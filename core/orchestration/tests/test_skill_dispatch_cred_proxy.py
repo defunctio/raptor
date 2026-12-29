@@ -158,7 +158,8 @@ class TestSettlement:
             lambda tid, **kw: {
                 "token_id": tid, "spent_usd": 0.75, "budget_usd": 5.0,
                 "requests_made": 3, "unpriced_requests": 0,
-                "last_model": "claude-opus-4-8", "status": "active",
+                "last_model": "claude-opus-4-8", "status": "revoked",
+                "requests_in_flight": 0,
             },
         )
         monkeypatch.setattr(
@@ -173,6 +174,7 @@ class TestSettlement:
             (tmp_path / "cc-proxy-spend.json").read_text(),
         )
         assert artifact["dispatcher_spent_usd"] == 0.75
+        assert artifact["settlement"] == "settled"
         # Max-of-ledgers with a 0 child report → dispatcher ledger.
         assert artifact["reconciled_usd"] == 0.75
         assert artifact["token_id"] == "tid"
@@ -193,6 +195,7 @@ class TestSettlement:
             (tmp_path / "cc-proxy-spend.json").read_text(),
         )
         assert artifact["dispatcher_spent_usd"] == 0.0
+        assert artifact["settlement"] == "unavailable"
 
 
 class TestRunSkillDispatchProxyMode:

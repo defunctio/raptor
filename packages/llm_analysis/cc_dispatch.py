@@ -127,6 +127,10 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
     )
 
     ledger = AgentSpend()
+
+    def outcome(**kwargs) -> DispatchResult:
+        return DispatchResult(proxy_settlement=ledger.settlement, **kwargs)
+
     try:
         from core.security.cc_trust import open_cc_trust_check
         with open_cc_trust_check(str(target)) as held:
@@ -138,16 +142,16 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
             )
     except subprocess.TimeoutExpired as e:
         _, cost = _envelope_usage(e.stdout, "", ledger)
-        return DispatchResult(result={"error": f"timeout after {timeout}s"}, cost=cost)
+        return outcome(result={"error": f"timeout after {timeout}s"}, cost=cost)
     except (FileNotFoundError, PermissionError) as e:
-        return DispatchResult(result={"error": f"sandbox-launch failure: {e!r}"},
-                              cost=ledger.reconcile())
+        return outcome(result={"error": f"sandbox-launch failure: {e!r}"},
+                       cost=ledger.reconcile())
     except OSError as e:
         # Catch-all for low-level OS failures (resource exhaustion,
         # ENOENT on a sandbox-internal path) — these are recoverable
         # at the per-finding level even when persistent.
-        return DispatchResult(result={"error": f"OS error invoking sandbox: {e!r}"},
-                              cost=ledger.reconcile())
+        return outcome(result={"error": f"OS error invoking sandbox: {e!r}"},
+                       cost=ledger.reconcile())
 
     metadata, cost = _envelope_usage(proc.stdout, proc.stderr, ledger)
     if proc.returncode != 0:
@@ -166,7 +170,7 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
         write_debug(out_dir, f"dispatch_{_debug_tag}", proc.stdout,
                     proc.stderr, result)
         model = metadata.get("analysed_by", "")
-        return DispatchResult(
+        return outcome(
             result=result, cost=cost,
             tokens=sanitize_iterations(metadata.get("_tokens", 0)),
             model=model if isinstance(model, str) else "",
@@ -189,7 +193,7 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
         result = {"error": f"parse failure: {e!r}"}
         write_debug(out_dir, f"dispatch_parse_{_debug_tag}", proc.stdout,
                     proc.stderr, result)
-        return DispatchResult(result=result, cost=cost)
+        return outcome(result=result, cost=cost)
 
     # Analysis fields cannot supply transport usage or model attribution.
     for key in ("cost_usd", "_tokens", "analysed_by", "duration_seconds"):
@@ -242,8 +246,8 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
             logger.warning("Low-quality CC response (q=%.2f), incomplete: %s",
                            validated.quality, validated.incomplete)
 
-    return DispatchResult(result=parsed, cost=cost, tokens=tokens, model=model,
-                          duration=duration, quality=quality)
+    return outcome(result=parsed, cost=cost, tokens=tokens, model=model,
+                   duration=duration, quality=quality)
 
 
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]")

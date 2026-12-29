@@ -1117,6 +1117,95 @@ class TestPlanes:
             assert resp.status_code == 401
 
     @pytest.mark.upstream_forward
+    @pytest.mark.parametrize("pending", [False, True])
+    def test_reviewer_timeout_during_stream_booking(
+        self, fake_creds, tmp_path, monkeypatch, cc_spawn_machinery_enabled, pending,
+    ):
+        """Hold the last usage booking until the VM has timed out and revoked."""
+        import subprocess
+        from concurrent.futures import ThreadPoolExecutor
+
+        from core.llm import cc_agent
+        from core.llm.dispatcher import client, server
+        from packages.llm_analysis.cc_dispatch import invoke_cc_simple
+
+        target = tmp_path / "source"
+        target.mkdir()
+        with ExitStack() as cleanup:
+            upstream = _Upstream("sse")
+            cleanup.callback(upstream.shutdown)
+            d = _make_dispatcher(fake_creds, tmp_path, upstream)
+            cleanup.callback(d.shutdown)
+            worker = _worker_token(d)
+            monkeypatch.setattr(client, "_get_or_read_token", lambda: worker)
+            monkeypatch.setenv("RAPTOR_LLM_SOCKET", str(d.socket_path))
+            for key in ("RAPTOR_CC_CREDENTIAL_MODE", "RAPTOR_NO_CLAUDE",
+                        "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+                        "CLAUDE_CODE_USE_FOUNDRY", *cc_agent._MODEL_VARS):
+                monkeypatch.delenv(key, raising=False)
+            monkeypatch.setenv("ANTHROPIC_MODEL", _PRICED_MODEL)
+            booking, release = threading.Event(), threading.Event()
+            book = d._book_child_usage
+            wait_for = d._child_settled.wait_for
+            ids = []
+
+            def delayed(rec, scanner, *, aborted):
+                ids.append(rec.token_id)
+                booking.set()
+                assert release.wait(15)
+                book(rec, scanner, aborted=aborted)
+
+            def wait(predicate, timeout):
+                assert not predicate()
+                if not pending:
+                    release.set()
+                return wait_for(predicate, timeout)
+
+            monkeypatch.setattr(d, "_book_child_usage", delayed)
+            monkeypatch.setattr(d._child_settled, "wait_for", wait)
+            if pending:
+                monkeypatch.setattr(server, "_CHILD_SETTLE_TIMEOUT_S", 0.01)
+            pool = cleanup.enter_context(ThreadPoolExecutor(max_workers=1))
+            cleanup.callback(release.set)
+
+            def guest(cmd, *, dispatcher, env, **kwargs):
+                def request():
+                    transport = httpx.HTTPTransport(uds=str(dispatcher))
+                    with httpx.Client(transport=transport, timeout=15) as conn:
+                        return _messages_post(conn, env["ANTHROPIC_AUTH_TOKEN"])
+
+                pool.submit(request)
+                assert booking.wait(10)
+                raise subprocess.TimeoutExpired(cmd, 1)
+
+            monkeypatch.setattr("core.sandbox.run_agent_vm", guest)
+            result = invoke_cc_simple("review", None, target, "ignored", tmp_path)
+            assert "timeout" in result.result["error"]
+            assert result.proxy_settlement == ("pending" if pending else "settled")
+            assert result.cost == pytest.approx(0.0 if pending else _expected_cost())
+            record = d.child_spend(ids[0])
+            assert record["status"] == "revoked"
+            assert record["requests_in_flight"] == int(pending)
+            release.set()
+            assert _wait_spend(d, ids[0])["spent_usd"] == pytest.approx(_expected_cost())
+
+    def test_revocation_between_validation_and_admission_blocks_forward(self, fake_creds, tmp_path):
+        with ExitStack() as cleanup:
+            upstream = _Upstream("json")
+            cleanup.callback(upstream.shutdown)
+            d = _make_dispatcher(fake_creds, tmp_path, upstream)
+            cleanup.callback(d.shutdown)
+            token, info = d.allocate_child("revoked", budget_usd=1.0, ttl_s=60)
+            rec, error = d._validate_token(token)
+            assert not error and d.revoke_child(info["token_id"])
+            deny, reserved = d._authorize_child_request(
+                rec, "anthropic", "POST", json.dumps({"model": _PRICED_MODEL}).encode(),
+                "/v1/messages",
+            )
+            assert deny and deny[0] == 401 and not reserved
+            assert not d.child_spend(info["token_id"])["requests_in_flight"]
+
+    @pytest.mark.upstream_forward
     def test_vm_job_settles_and_revokes_after_lost_result(
         self, fake_creds, tmp_path, monkeypatch, cc_spawn_machinery_enabled,
     ):
@@ -1161,6 +1250,7 @@ class TestPlanes:
             ledger = json.loads((tmp_path / "cc-proxy-spend.json").read_text())
             record = d.child_spend(ledger["token_id"])
             assert record["status"] == "revoked"
+            assert ledger["settlement"] == "settled" and not ledger["requests_in_flight"]
             assert record["requests_made"] == 1
             assert record["spent_usd"] == ledger["dispatcher_spent_usd"] > 0
 

@@ -69,6 +69,7 @@ class AgentSpend:
     """One dispatch's host ledger, available even if the VM times out."""
 
     dispatcher_usd: float = 0.0
+    settlement: str | None = None
 
     def reconcile(self, reported_usd: float = 0.0) -> float:
         from core.llm.dispatcher.client import reconcile_child_spend
@@ -108,23 +109,31 @@ def _setup_cc_proxy_credentials(
 
 def _settle_cc_proxy_credentials(
     creds: _CCProxyCredentials, run_dir: Path | None, log_label: str,
-) -> float:
-    """Retain the host booking and revoke even on failed spend reads."""
+) -> AgentSpend:
+    """Stop new admissions before waiting for the last usage booking."""
     from core.llm.cost import sanitize_cost
     from core.llm.dispatcher.client import (
         child_token_spend,
         revoke_child_token,
     )
+    revoked = False
+    try:
+        revoked = revoke_child_token(creds.token_id).get("revoked") is True
+    except (RuntimeError, OSError):
+        logger.warning("%s could not revoke the child token", log_label)
     spend: dict = {}
     try:
-        spend = child_token_spend(creds.token_id)
+        spend = child_token_spend(creds.token_id, wait_for_settlement=True)
     except (RuntimeError, OSError):
         logger.warning("%s could not read child-token spend", log_label)
-    finally:
-        try:
-            revoke_child_token(creds.token_id)
-        except (RuntimeError, OSError):
-            logger.warning("%s could not revoke the child token", log_label)
+    pending = spend.get("requests_in_flight")
+    if not revoked or spend.get("status") != "revoked" or type(pending) is not int:
+        settlement = "unavailable"
+    else:
+        settlement = "pending" if pending else "settled"
+    if settlement != "settled":
+        logger.warning("%s child-token settlement %s, recorded cost is a lower bound",
+                       log_label, settlement)
     booked = sanitize_cost(spend.get("spent_usd"))
     logger.info(
         "%s: credential-proxy spend $%.4f of $%.2f budget "
@@ -146,10 +155,12 @@ def _settle_cc_proxy_credentials(
                 "unpriced_requests": spend.get("unpriced_requests", 0),
                 "last_model": spend.get("last_model"),
                 "status": spend.get("status"),
+                "requests_in_flight": pending,
+                "settlement": settlement,
             })
         except OSError:
             logger.warning("%s could not write the child spend ledger", log_label)
-    return booked
+    return AgentSpend(booked, settlement)
 
 
 def _guest_env(creds: _CCProxyCredentials | None, *, skill: bool) -> dict[str, str]:
@@ -226,6 +237,9 @@ def run_cc_agent(
             try:
                 booked = _settle_cc_proxy_credentials(creds, output, caller_label)
                 if ledger is not None:
-                    ledger.dispatcher_usd = booked
+                    ledger.dispatcher_usd = booked.dispatcher_usd
+                    ledger.settlement = booked.settlement
             except Exception:
+                if ledger is not None:
+                    ledger.settlement = "unavailable"
                 logger.warning("%s: credential-proxy settlement failed", caller_label)
