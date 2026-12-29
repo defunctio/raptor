@@ -83,7 +83,9 @@ def guest(monkeypatch, tmp_path):
     assert outside.read_text() == "private"
 
 
-def test_guest_with_child_route(guest, tmp_path, short_sock_dir, monkeypatch):
+@pytest.mark.parametrize("project", [False, True], ids=["standalone", "project"])
+def test_guest_with_child_route(guest, tmp_path, short_sock_dir, monkeypatch, project):
+    from core.inventory import save_checklist
     from core.run import pin
 
     path = short_sock_dir / "llm-child.sock"
@@ -91,11 +93,16 @@ def test_guest_with_child_route(guest, tmp_path, short_sock_dir, monkeypatch):
     output.mkdir()
     record = output / ".raptor-run.json"
     record.write_text("host-only")
-    monkeypatch.setattr(pin, "pin_project_dir", lambda run: tmp_path)
-    slot = tmp_path / "checklist.json"
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     inventory = {"target_path": str(tmp_path / "target"), "files": [{"path": "source.txt"}]}
-    slot.write_text(json.dumps(inventory))
-    (output / slot.name).symlink_to("../checklist.json")
+    slot = (tmp_path if project else output) / "checklist.json"
+    save_checklist(slot.parent, inventory)
+    if project:
+        monkeypatch.setattr(pin, "pin_project_dir", lambda run: tmp_path)
+        (output / slot.name).symlink_to("../checklist.json")
+    lock = slot.with_suffix(".lock")
+    before = slot.read_bytes(), lock.read_bytes()
+    entries = set(output.iterdir())
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(str(path))
         server.listen()
@@ -119,16 +126,17 @@ def test_guest_with_child_route(guest, tmp_path, short_sock_dir, monkeypatch):
                     with socket.socket(socket.AF_UNIX) as wake:
                         wake.connect(str(path))
     assert proc.returncode == 0, proc.stderr
-    assert proc.stderr == "probe stderr\n"
+    # An unstamped guest copy may also emit an inventory provenance warning.
+    assert proc.stderr.endswith("probe stderr\n")
     assert json.loads(proc.stdout) == {
         "uid": 1000, "groups": [], "interfaces": ["lo"], "home": "/run/agent-home",
         "mtime_ns": (tmp_path / "target/source.txt").stat().st_mtime_ns,
         "source": "source 🦖", "system": "system 🦖", "can_write": False,
         "private": [], "port": False, "cwd": str(output), "reply": "pong",
     }
-    assert set(output.iterdir()) == {record, output / "report.md", output / slot.name}
-    assert (output / slot.name).is_symlink()
-    assert json.loads(slot.read_text()) == inventory
+    assert set(output.iterdir()) == entries | {output / "report.md"}
+    assert (output / slot.name).is_symlink() is project
+    assert (slot.read_bytes(), lock.read_bytes()) == before
     assert record.read_text() == "host-only"
     assert (output / "report.md").read_text() == "guest report"
 

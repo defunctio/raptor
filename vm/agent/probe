@@ -23,7 +23,20 @@ def main():
         (here / "sandbox-activity.txt").write_text("guest-only evidence")
         inventory = here / "checklist.json"
         assert not inventory.is_symlink() and not os.access(inventory, os.W_OK)
+        assert not inventory.with_suffix(".lock").exists()
         assert json.loads(inventory.read_text())["files"] == [{"path": "source.txt"}]
+        # The built image includes RAPTOR. Exercise its real inventory reader
+        # under the guest UID as well as the checks used by minimal boots.
+        runtime = Path("/opt/raptor")
+        if runtime.is_dir():
+            import site
+
+            python = f"python{sys.version_info.major}.{sys.version_info.minor}"
+            site.addsitedir(str(runtime / ".venv/lib" / python / "site-packages"))
+            sys.path.insert(0, str(runtime))
+            from core.inventory import read_checklist
+
+            assert read_checklist(here)["files"] == [{"path": "source.txt"}]
         # Helpers may replace the guest copy during a local rebuild.
         rebuilt = here / "rebuilt.json"
         rebuilt.write_text('{"files":[]}')

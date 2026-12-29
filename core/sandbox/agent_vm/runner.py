@@ -173,6 +173,12 @@ def run_agent_vm(
             if output is not None and any(p.is_relative_to(output) for p in inputs):
                 raise wire.ProtocolError("overlapping agent VM grants")
             grants = dict.fromkeys((*inputs, output) if output is not None else inputs)
+            # A copied flock does not synchronize with its host counterpart.
+            # Guest helpers also rightly refuse a lock owned by the stager.
+            # Leave run-local locks behind, preserving ordinary source files.
+            excluded = {path / "checklist.lock" for path in grants if path != target}
+            if evidence:
+                excluded.add(evidence)
             denied = protected_objects(grants)
             for path in grants:
                 if any(p.is_relative_to(path) for p in (vm.kernel, vm.initrd, vm.qemu)):
@@ -232,7 +238,7 @@ def run_agent_vm(
                             raise  # The overall job deadline was the limiting one.
                         raise wire.ProtocolError("agent VM boot timed out before the handshake") from exc
                     send(b"J", job)
-                    snapshot(roots, send, exclude={evidence} if evidence else set(),
+                    snapshot(roots, send, exclude=excluded,
                              deadline=deadline, denied=blocked, projects=projects)
                     _expect(sock, deadline, wire.frame(b"A"))
                     if recheck and recheck():

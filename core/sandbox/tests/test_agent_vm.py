@@ -359,6 +359,23 @@ def test_only_explicit_prior_run_is_staged(machine):
     ]
 
 
+def test_standalone_and_context_inventory_leave_host_locks_behind(machine, tmp_path, monkeypatch):
+    from core.inventory import save_checklist
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    prior = tmp_path / "prior"
+    prior.mkdir()
+    (machine.target / "checklist.lock").write_text("source")
+    for run in (machine.output, prior):
+        save_checklist(run, {"files": [{"path": "file"}]})
+        assert (run / "checklist.lock").is_file()
+    machine.run(_READY + _DONE, context_dirs=(prior,))
+    paths = {Path(os.fsdecode(value[wire.MTIME.size:]))
+             for tag, value in machine.received if tag == b"F" and value}
+    assert paths == {machine.target / "file", machine.target / "checklist.lock",
+                     machine.output / "checklist.json", prior / "checklist.json"}
+
+
 @pytest.mark.parametrize("layout", ["single", "sharded", "absent"])
 def test_pinned_project_inventory_is_input_only(machine, tmp_path, monkeypatch, layout):
     from core import inventory
