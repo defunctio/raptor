@@ -29,7 +29,7 @@ from core.testing.state_isolation import pin_user_state_dirs
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
-# The dispatch transport is faked (run_untrusted_networked patched) —
+# The dispatch transport is faked (run_agent_vm patched) —
 # clear the kill switch the root conftest sets.
 pytestmark = pytest.mark.usefixtures("cc_spawn_machinery_enabled")
 
@@ -118,8 +118,6 @@ def seam(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "core.security.rule_of_two._session_has_human_terminal",
         lambda: True)
-    monkeypatch.setattr("core.llm.cc_adapter.resolve_claude_cli",
-                        lambda explicit=None: "/bin/true")
 
     def _fake_cc_dispatch(cmd, *args, **kwargs):
         # The faked LLM: write the terminal artifact the output probe
@@ -131,11 +129,11 @@ def seam(tmp_path, monkeypatch):
         return SimpleNamespace(returncode=0, stdout="done", stderr="")
 
     monkeypatch.setattr(
-        "core.orchestration.skill_dispatch.run_untrusted_networked",
+        "core.sandbox.run_agent_vm",
         _fake_cc_dispatch)
     monkeypatch.setattr(
-        "core.llm.cc_probe.probe_cc_session_model",
-        lambda _binary=None: "fake-model")
+        "core.sandbox.check_agent_vm_available",
+        lambda: True)
 
     return SimpleNamespace(code=code, proj_out=proj_out, parent=parent,
                            out_base=out_base, projects_dir=projects_dir)

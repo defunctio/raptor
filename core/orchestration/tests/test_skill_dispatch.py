@@ -40,7 +40,7 @@ from core.orchestration.skill_dispatch import (
 )
 
 
-# Dispatch here is mocked (run_untrusted_networked patched throughout)
+# Dispatch here is mocked (run_agent_vm patched throughout)
 # — the gate/staging logic is under test, so the transport kill switch
 # the root conftest sets is cleared for this module.
 pytestmark = pytest.mark.usefixtures("cc_spawn_machinery_enabled")
@@ -49,6 +49,7 @@ _FIRST_PARTY_PROVIDER_ENV = {
     "CLAUDE_CODE_USE_BEDROCK": "",
     "CLAUDE_CODE_USE_VERTEX": "",
     "CLAUDE_CODE_USE_FOUNDRY": "",
+    "RAPTOR_CC_CREDENTIAL_MODE": "env",
 }
 
 _interactive_patch = None
@@ -76,17 +77,9 @@ def _ok(returncode=0, stdout="", stderr=""):
 
 def _faithful_ok(kwargs: dict, *, returncode: int = 0, stdout: str = "",
                  stderr: str = "") -> MagicMock:
-    """CompletedProcess-shaped result honouring the runner's capture
-    contract: streams exist ONLY when the dispatch requested
-    ``capture_output`` (the sandbox runner defaults it to False, under
-    which both streams are ``None``). A fake that hands streams back
-    unconditionally is exactly how the missing-capture defect stayed
-    invisible to a green suite — every stream-consuming double in this
-    file must route through here.
-    """
-    if kwargs.get("capture_output"):
-        return _ok(returncode=returncode, stdout=stdout, stderr=stderr)
-    return _ok(returncode=returncode, stdout=None, stderr=None)
+    """The VM always captures both pipes, independent of caller keywords."""
+    assert "prompt" in kwargs and "stdin" not in kwargs
+    return _ok(returncode=returncode, stdout=stdout, stderr=stderr)
 
 
 #: Static program text for the honest-fake dispatch child. Never
@@ -123,7 +116,7 @@ def _lifecycle_dispatcher(start_dir):
     return dispatcher
 
 
-def _run(tmp, run_dir, *, sandbox=None, probe_result="fake-model", **overrides):
+def _run(tmp, run_dir, *, sandbox=None, vm_available=True, **overrides):
     dispatcher = _lifecycle_dispatcher(run_dir)
     kwargs = {
         "command": "validate",
@@ -139,10 +132,10 @@ def _run(tmp, run_dir, *, sandbox=None, probe_result="fake-model", **overrides):
     kwargs.update(overrides)
     with mock_module_attribute(_mock_owner('core.orchestration.skill_dispatch'), 'subprocess', 'run',
                side_effect=dispatcher), \
-         patch("core.orchestration.skill_dispatch.run_untrusted_networked",
+         patch("core.sandbox.run_agent_vm",
                side_effect=sandbox or dispatcher), \
-         patch("core.llm.cc_probe.probe_cc_session_model",
-               return_value=probe_result), \
+         patch("core.sandbox.check_agent_vm_available",
+               return_value=vm_available), \
          patch.dict("os.environ", _FIRST_PARTY_PROVIDER_ENV):
         return run_skill_dispatch(**kwargs)
 
@@ -221,21 +214,13 @@ class GateOrderTests(unittest.TestCase):
         self.assertFalse(result.ran)
         self.assertEqual(result.skipped_reason, "Migration required")
 
-    def test_claude_missing(self):
-        # Resolution moved to cc_adapter.resolve_claude_cli (realpath
-        # at the seam); missing CLI still gates the dispatch off.
-        with TemporaryDirectory() as tmp, \
-             patch("core.llm.cc_adapter.resolve_claude_cli",
-                   return_value=None):
-            result = _run(tmp, Path(tmp) / "run", claude_bin=None)
+    def test_no_vm_rejects_even_with_an_explicit_host_binary(self):
+        with TemporaryDirectory() as tmp:
+            result = _run(tmp, Path(tmp) / "run", vm_available=False, claude_bin="/bin/true")
         self.assertFalse(result.ran)
-        self.assertIn("claude not on PATH", result.skipped_reason)
+        self.assertIn("Agent VM unavailable", result.skipped_reason)
 
-    @pytest.mark.fresh_process  # Real calibration probe seals the process.
-    def test_symlinked_claude_dispatches_via_realpath(self):
-        # The mount-ns visibility check realpaths cmd[0]; execing the
-        # symlink silently downgraded isolation. The dispatch must
-        # exec the REAL binary path (selftest-05 precedent).
+    def test_symlinked_host_binary_cannot_choose_guest_cli(self):
         with TemporaryDirectory() as tmp:
             real = Path(tmp) / "versions" / "1.0" / "claude"
             real.parent.mkdir(parents=True)
@@ -255,7 +240,8 @@ class GateOrderTests(unittest.TestCase):
                           sandbox=_sandbox_spy)
         self.assertTrue(result.ran)
         self.assertTrue(seen_cmds, "sandboxed dispatch never spawned")
-        self.assertEqual(seen_cmds[0][0], str(real.resolve()))
+        self.assertEqual(seen_cmds[0][0], "/usr/local/bin/claude")
+        self.assertNotIn(str(link), seen_cmds[0])
 
     def test_preflight_skip_reason_propagates(self):
         with TemporaryDirectory() as tmp:
@@ -303,10 +289,9 @@ class DispatchFlowTests(unittest.TestCase):
 
             with mock_module_attribute(_mock_owner('core.orchestration.skill_dispatch'), 'subprocess', 'run',
                        side_effect=_tracking), \
-                 patch("core.orchestration.skill_dispatch."
-                       "run_untrusted_networked", side_effect=dispatcher), \
-                 patch("core.llm.cc_probe.probe_cc_session_model",
-                       return_value="fake-model"):
+                 patch("core.sandbox.run_agent_vm", side_effect=dispatcher), \
+                 patch("core.sandbox.check_agent_vm_available",
+                       return_value=True):
                 result = run_skill_dispatch(
                     command="validate", target=Path(tmp), tools="Read",
                     budget_usd="1.00", timeout_s=60,
@@ -440,13 +425,11 @@ class DispatchFlowTests(unittest.TestCase):
         self.assertIn("RAPTOR_NO_CLAUDE", result.skipped_reason)
         self.assertIsNone(result.run_dir)
 
-    def test_cc_probe_unusable_skips_before_lifecycle(self):
-        # cc-probe returns None → skip cleanly BEFORE start_lifecycle
-        # creates a run dir. No lifecycle calls, no wasted work.
+    def test_vm_unavailable_skips_before_lifecycle(self):
         with TemporaryDirectory() as tmp:
-            result = _run(tmp, Path(tmp) / "run", probe_result=None)
+            result = _run(tmp, Path(tmp) / "run", vm_available=False)
         self.assertFalse(result.ran)
-        self.assertIn("not usable", result.skipped_reason)
+        self.assertIn("VM unavailable", result.skipped_reason)
         self.assertIsNone(result.run_dir)
 
     def test_sandbox_setup_error_reason_is_classifiable(self):
@@ -530,10 +513,9 @@ class DispatchFlowTests(unittest.TestCase):
 
             with mock_module_attribute(_mock_owner('core.orchestration.skill_dispatch'), 'subprocess', 'run',
                        side_effect=_tracking), \
-                 patch("core.orchestration.skill_dispatch."
-                       "run_untrusted_networked", side_effect=_sandbox), \
-                 patch("core.llm.cc_probe.probe_cc_session_model",
-                       return_value="fake-model"), \
+                 patch("core.sandbox.run_agent_vm", side_effect=_sandbox), \
+                 patch("core.sandbox.check_agent_vm_available",
+                       return_value=True), \
                  self.assertRaises(KeyboardInterrupt):
                 run_skill_dispatch(
                     command="validate", target=Path(tmp), tools="Read",
@@ -562,8 +544,8 @@ class DispatchFlowTests(unittest.TestCase):
                 result = _run(tmp, run_dir, sandbox=_sandbox,
                               context_dirs=(ctx,))
             self.assertTrue(result.ran)
-            paths = captured["kwargs"].get("readable_paths") or []
-            self.assertIn(str(ctx.resolve()), paths)
+            self.assertEqual(captured["kwargs"]["context_dirs"], [ctx.resolve()])
+            self.assertNotIn("readable_paths", captured["kwargs"])
             cmd = captured["cmd"]
             add_dirs = {cmd[i + 1] for i, a in enumerate(cmd)
                         if a == "--add-dir"}
@@ -679,9 +661,9 @@ class TrustMarkerPropagationTests(unittest.TestCase):
             self.assertTrue(result.ran)
         return captured
 
-    def test_dispatch_opts_into_trust_marker_keep(self):
-        captured = self._dispatch_kwargs({"CLAUDECODE": "1"})
-        self.assertIs(captured.get("keep_trust_markers"), True)
+    def test_dispatch_rejects_noncanonical_marker_values(self):
+        captured = self._dispatch_kwargs({"CLAUDECODE": "other"})
+        self.assertNotIn("CLAUDECODE", captured["env"])
 
     def test_trusted_parent_marker_reaches_child_env(self):
         captured = self._dispatch_kwargs({"CLAUDECODE": "1"})
@@ -726,7 +708,8 @@ class SpawnContextTests(unittest.TestCase):
     def test_child_cwd_is_the_run_dir(self):
         holder = []
         captured = self._dispatch_kwargs({"CLAUDECODE": "1"}, holder)
-        self.assertEqual(captured.get("cwd"), str(holder[0]))
+        self.assertEqual(captured["output"], holder[0])
+        self.assertNotIn("cwd", captured)
 
     def test_spawn_opts_into_credential_minting(self):
         """The spawn site passes mint_aws_credentials=True — wiring
@@ -1040,40 +1023,20 @@ class ChildTailTests(unittest.TestCase):
 
 
 class ChildStreamCaptureTests(unittest.TestCase):
-    """The dispatch must REQUEST stream capture from the sandbox.
-
-    The sandbox runner's ``capture_output`` defaults to False, under
-    which the returned CompletedProcess carries ``stdout=None`` /
-    ``stderr=None`` — the child's narrative goes to the parent's
-    inherited stdio and is never persisted. A dispatch that omits the
-    kwarg makes every failure-path artifact (dispatch-child-tail.log,
-    the WARNING excerpt, the postpass record's embedded tail) EMPTY
-    for every failing child: a multi-minute billed pass exits nonzero
-    with nothing diagnosable in the run dir. The fakes here mirror
-    the real runner's capture contract instead of unconditionally
-    handing streams back.
-    """
+    """The VM owns stream capture. The caller owns failure diagnostics."""
 
     def _faithful_sandbox(self, run_dir, *, returncode,
                           stdout="", stderr="", seen=None):
-        """run()-faithful fake: streams exist ONLY when capture was
-        requested (mirrors the runner's capture_output=False default,
-        under which both CompletedProcess streams are None)."""
         dispatcher = _lifecycle_dispatcher(run_dir)
 
         def _sandbox(cmd, *args, **kwargs):
             dispatcher(cmd, *args, **kwargs)
             if seen is not None:
                 seen.update(kwargs)
-            if kwargs.get("capture_output"):
-                return _ok(returncode=returncode,
-                           stdout=stdout, stderr=stderr)
-            return _ok(returncode=returncode, stdout=None, stderr=None)
+            return _faithful_ok(kwargs, returncode=returncode, stdout=stdout, stderr=stderr)
         return _sandbox
 
-    def test_dispatch_requests_capture_with_replacing_decode(self):
-        # The kwargs ARE the contract: capture on, hostile bytes
-        # decoded with replacement instead of raising in the parent.
+    def test_dispatch_uses_the_vm_prompt_channel(self):
         with TemporaryDirectory() as tmp:
             run_dir = Path(tmp) / "run"
             seen = {}
@@ -1082,12 +1045,9 @@ class ChildStreamCaptureTests(unittest.TestCase):
                 sandbox=self._faithful_sandbox(
                     run_dir, returncode=0, seen=seen))
         self.assertTrue(result.ran)
-        self.assertIs(seen.get("capture_output"), True)
-        self.assertEqual(seen.get("errors"), "replace")
-        # text=True must be explicit: the sandbox fork backend decodes
-        # streams keyed solely on `text` (genuine run() would mask its
-        # omission because errors= alone enables text mode there).
-        self.assertIs(seen.get("text"), True)
+        self.assertEqual(seen["prompt"], "prompt")
+        self.assertNotIn("stdin", seen)
+        self.assertNotIn("input", seen)
 
     def test_failing_child_leaves_a_nonempty_diagnostic(self):
         # The regression this class exists for: under a run()-faithful
@@ -1183,32 +1143,11 @@ class ChildStreamCaptureTests(unittest.TestCase):
 
 
 class RealChildStreamCaptureTests(unittest.TestCase):
-    """Capture pins that bite on a REAL subprocess child.
+    """Exercise the diagnostic writer with real pipes, invalid UTF-8 and timeouts.
 
-    The doubles above pin the kwargs contract and the artifact writer;
-    none of them exercises actual stream capture — a hand-written fake
-    decides what streams look like, so it can never catch a decode
-    posture or plumbing regression the fake's author didn't imagine.
-    These tests spawn a real child process through a runner-shaped shim
-    that forwards the dispatch's stream-plumbing kwargs VERBATIM
-    (present-or-absent — never defaulted by the shim) to the genuine
-    ``subprocess.run``: real pipes, real nonzero exits, real
-    invalid-UTF-8 bytes on both streams, a real timeout kill. If the
-    dispatch stops requesting capture the streams come back ``None``
-    from the OS-level run, and if it drops ``errors="replace"`` a
-    hostile byte raises ``UnicodeDecodeError`` in the parent — either
-    way these tests fail on the real mechanism, not on a double's
-    say-so.
+    The local child stands in for a synthetic guest. Real VM framing and
+    replacement decoding are exercised by core/sandbox/tests/test_agent_vm.py.
     """
-
-    #: The dispatch kwargs that ARE the stream-plumbing contract with
-    #: the runner. Sandbox-only kwargs (target/output/env/cwd/...) are
-    #: dropped: the shim stands in for the sandbox, not for isolation.
-    #: `stdin` is deliberately absent: proxy-credential mode transports
-    #: a stdin file handle, but that leg exists only on the fork/netns
-    #: backend — a genuine-run() shim cannot exercise it honestly.
-    _STREAM_KWARGS = ("capture_output", "text", "errors", "input",
-                      "timeout")
 
     def _write_child(self, tmp: Path) -> Path:
         child = Path(tmp) / "dispatch-child.py"
@@ -1227,23 +1166,10 @@ class RealChildStreamCaptureTests(unittest.TestCase):
 
         def _sandbox(cmd: object, *args: object,
                      **kwargs: object) -> subprocess.CompletedProcess:
-            # text=True is pinned HERE because the genuine run() below
-            # cannot witness its omission: errors= alone still enables
-            # text mode. The real sandbox fork backend decodes keyed
-            # SOLELY on `text` — without it every stream comes back as
-            # bytes and both failure-path consumers crash before any
-            # artifact lands.
-            if kwargs.get("text") is not True:
-                raise AssertionError(
-                    "dispatch must pass text=True explicitly: the "
-                    "sandbox fork backend decodes streams keyed on it")
-            run_kwargs: dict = {k: kwargs[k] for k in self._STREAM_KWARGS
-                                if k in kwargs}
-            # _REAL_SUBPROCESS_RUN: subprocess.run itself is patched
-            # module-globally while the dispatch runs (see the import-
-            # time binding at the top of this file).
-            return _REAL_SUBPROCESS_RUN(child_argv, check=False,
-                                        **run_kwargs)
+            return _REAL_SUBPROCESS_RUN(
+                child_argv, check=False, input=kwargs["prompt"], timeout=kwargs["timeout"],
+                text=True, capture_output=True, errors="replace",
+            )
 
         return _sandbox
 
@@ -1847,11 +1773,10 @@ class StartLifecycleFailureDetailTests(unittest.TestCase):
             with mock_module_attribute(
                     _mock_owner('core.orchestration.skill_dispatch'), 'subprocess', 'run',
                     side_effect=dispatcher), \
-                 patch("core.orchestration.skill_dispatch."
-                       "run_untrusted_networked",
+                 patch("core.sandbox.run_agent_vm",
                        side_effect=dispatcher), \
-                 patch("core.llm.cc_probe.probe_cc_session_model",
-                       return_value="fake-model"), \
+                 patch("core.sandbox.check_agent_vm_available",
+                       return_value=True), \
                  patch("core.run.pin._process_project", None), \
                  patch("core.run.pin._process_project_set", False), \
                  patch.dict("os.environ", _FIRST_PARTY_PROVIDER_ENV), \

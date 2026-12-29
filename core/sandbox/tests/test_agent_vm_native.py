@@ -17,6 +17,7 @@ import pytest
 from core.config.agent_vm import AgentVM
 from core.sandbox.agent_vm import protocol as wire
 from core.sandbox.agent_vm import runner
+from core.testing.module_bindings import patch_module_attribute
 from core.testing.proxy_scope import isolated_proxy_scope
 
 pytestmark = pytest.mark.integration
@@ -127,7 +128,7 @@ def test_timeout_reaps_machine(guest, monkeypatch):
             launched.append(proc)
         return proc
 
-    monkeypatch.setattr(runner.subprocess, "Popen", record)
+    patch_module_attribute(monkeypatch, runner, "subprocess", "Popen", record)
     with isolated_proxy_scope(), pytest.raises(subprocess.TimeoutExpired) as exc:
         guest("", hang=True, timeout=75)
     assert exc.value.stderr == b"probe stderr\n"

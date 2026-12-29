@@ -361,9 +361,6 @@
     "core/llm/providers.py::LLMProvider._render_tool_protocol::unsanitised_llm_value::description": {
       "note": "tool-protocol / system-prompt construction from RAPTOR-authored ToolDef descriptions \u2014 prompt text, not an operator surface"
     },
-    "core/orchestration/skill_dispatch.py::run_skill_dispatch::unsanitised_llm_value::prompt": {
-      "note": "prompt-construction lane, not an operator terminal/report lane \u2014 input-side envelope territory"
-    },
     "core/recall/verify_enforced.py::render_verify_markdown::unsanitised_llm_value::file_path": {
       "note": "verify-enforced records are RAPTOR-authored artifacts; repo-derived path residue in the heading is the same triaged residual as this file's existing 'reason' entry \u2014 sanitise + register on next functional touch"
     },

@@ -28,26 +28,6 @@ from core.orchestration.agentic_passes import (
 from core.testing.module_bindings import patch_module_attribute
 
 
-import shutil
-from types import ModuleType
-from core.testing.module_views import scoped_function_imports
-
-_discovery_imports = ModuleType("dispatch_discovery_imports")
-
-
-@pytest.fixture(autouse=True)
-def _owned_discovery_imports(monkeypatch):
-    from core.llm import cc_adapter
-
-    with scoped_function_imports(cc_adapter, ("resolve_claude_cli",), {"shutil": shutil}) as imports:
-        try:
-            monkeypatch.setitem(globals(), "_discovery_imports", imports)
-            yield
-        finally:
-            monkeypatch.undo()
-
-
-
 @pytest.fixture(autouse=True)
 def _isolate_subprocess_run_patches(monkeypatch):
     """Keep subprocess run mocks on consumer-owned module bindings."""
@@ -58,7 +38,7 @@ def _isolate_subprocess_run_patches(monkeypatch):
     )
 
 
-# Dispatch here is mocked (run_untrusted_networked patched throughout)
+# Dispatch here is mocked (run_agent_vm patched throughout)
 # — the pass wiring is under test, so the transport kill switch the
 # root conftest sets is cleared for this module.
 pytestmark = pytest.mark.usefixtures("cc_spawn_machinery_enabled")
@@ -72,6 +52,7 @@ _FIRST_PARTY_PROVIDER_ENV = {
     "CLAUDE_CODE_USE_BEDROCK": "",
     "CLAUDE_CODE_USE_VERTEX": "",
     "CLAUDE_CODE_USE_FOUNDRY": "",
+    "RAPTOR_CC_CREDENTIAL_MODE": "env",
 }
 
 # Force the Rule-of-Two agentic-pass gate open for all tests except
@@ -123,10 +104,10 @@ def _patch_passes(dispatcher):
 
     with mock_module_attribute(_mock_owner('core.orchestration.skill_dispatch'), 'subprocess', 'run',
                side_effect=_subprocess_side_effect), \
-         patch("core.orchestration.skill_dispatch.run_untrusted_networked",
+         patch("core.sandbox.run_agent_vm",
                side_effect=_sandbox_side_effect), \
-         patch("core.llm.cc_probe.probe_cc_session_model",
-               return_value="fake-model"):
+         patch("core.sandbox.check_agent_vm_available",
+               return_value=True):
         yield combined
 
 
@@ -316,14 +297,14 @@ class UnderstandPrepassTests(unittest.TestCase):
         self.assertFalse(result.ran)
         self.assertIn("cc_trust", result.skipped_reason)
 
-    def test_skips_when_claude_not_on_path(self):
+    def test_skips_when_vm_unavailable(self):
         with TemporaryDirectory() as tmp, \
-             patch("core.llm.cc_adapter.resolve_claude_cli", return_value=None):
+             patch("core.sandbox.check_agent_vm_available", return_value=None):
             result = run_understand_prepass(
                 target=Path(tmp), agentic_out_dir=Path(tmp),
             )
         self.assertFalse(result.ran)
-        self.assertIn("claude not on PATH", result.skipped_reason)
+        self.assertIn("Agent VM unavailable", result.skipped_reason)
 
     def test_skips_when_lifecycle_start_fails(self):
         with TemporaryDirectory() as tmp:
@@ -405,9 +386,9 @@ class UnderstandPrepassTests(unittest.TestCase):
 
             # RAPTOR_DIR must be in --add-dir so the subprocess can read
             # .claude/skills/code-understanding/SKILL.md.
-            from core.orchestration.agentic_passes import _RAPTOR_DIR
+            from core.llm.cc_agent import GUEST_RAPTOR
             add_dirs = {cmd[i + 1] for i, a in enumerate(cmd) if a == "--add-dir"}
-            self.assertIn(str(_RAPTOR_DIR), add_dirs)
+            self.assertIn(GUEST_RAPTOR, add_dirs)
             self.assertIn(str(understand_dir.resolve()), add_dirs)
 
     def test_claude_dispatch_uses_sandbox_with_egress_proxy(self):
@@ -426,10 +407,10 @@ class UnderstandPrepassTests(unittest.TestCase):
 
             with mock_module_attribute(_mock_owner('core.orchestration.skill_dispatch'), 'subprocess', 'run',
                        side_effect=dispatcher), \
-                 patch("core.orchestration.skill_dispatch.run_untrusted_networked",
+                 patch("core.sandbox.run_agent_vm",
                        side_effect=_sandbox_capture), \
-                 patch("core.llm.cc_probe.probe_cc_session_model",
-                       return_value="fake-model"), \
+                 patch("core.sandbox.check_agent_vm_available",
+                       return_value=True), \
                  patch.dict("os.environ", _FIRST_PARTY_PROVIDER_ENV):
                 run_understand_prepass(
                     target=tmp, agentic_out_dir=tmp,
@@ -451,17 +432,9 @@ class UnderstandPrepassTests(unittest.TestCase):
             self.assertIn("mcp-proxy.anthropic.com", hosts)
             self.assertIn("downloads.claude.ai", hosts)
             self.assertEqual(kw.get("caller_label"), "agentic-understand")
-            # readable_paths must include ~/.claude (Claude Code OAuth)
-            # and RAPTOR_DIR (for libexec scripts the LLM invokes).
-            paths = kw.get("readable_paths") or []
-            self.assertTrue(any(p.endswith("/.claude") for p in paths),
-                            f"missing ~/.claude in readable_paths: {paths!r}")
-            # Assert the actual module-derived path, not a "raptor"
-            # substring — the repo dir is not always named raptor
-            # (worktrees, CI checkouts).
-            from core.orchestration.agentic_passes import _RAPTOR_DIR
-            self.assertIn(str(_RAPTOR_DIR), paths,
-                          f"missing RAPTOR_DIR in readable_paths: {paths!r}")
+            self.assertNotIn("readable_paths", kw)
+            self.assertEqual(kw["env"]["RAPTOR_DIR"], "/opt/raptor")
+            self.assertEqual(kw["context_dirs"], [])
 
     def test_happy_path_enriches_agentic_checklist(self):
         # End-to-end: pre-pass writes context-map.json into the understand
@@ -578,6 +551,7 @@ class ValidatePostpassTests(unittest.TestCase):
         path.write_text(json.dumps({"results": results}))
         return path
 
+    @patch("core.sandbox.check_agent_vm_available", new=lambda: True)
     def test_skips_when_no_findings_qualify(self):
         with TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -601,6 +575,7 @@ class ValidatePostpassTests(unittest.TestCase):
             )
         self.assertFalse(result.ran)
 
+    @patch("core.sandbox.check_agent_vm_available", new=lambda: True)
     def test_skips_when_report_missing(self):
         with TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -651,7 +626,7 @@ class ValidatePostpassTests(unittest.TestCase):
             # Find the claude call and verify finding_ids do NOT appear inline.
             claude_call = next(c for c in mock_run.call_args_list
                                if Path(c.args[0][0]).name == "claude")
-            prompt = claude_call.kwargs["input"]
+            prompt = claude_call.kwargs["prompt"]
             self.assertIn("selected-findings.json", prompt)
             self.assertNotIn("FINDING-F1", prompt)
             self.assertNotIn("FINDING-F2", prompt)
@@ -693,10 +668,10 @@ class ValidatePostpassTests(unittest.TestCase):
 
             with mock_module_attribute(_mock_owner('core.orchestration.skill_dispatch'), 'subprocess', 'run',
                        side_effect=dispatcher), \
-                 patch("core.orchestration.skill_dispatch.run_untrusted_networked",
+                 patch("core.sandbox.run_agent_vm",
                        side_effect=_sandbox_capture), \
-                 patch("core.llm.cc_probe.probe_cc_session_model",
-                       return_value="fake-model"), \
+                 patch("core.sandbox.check_agent_vm_available",
+                       return_value=True), \
                  patch.dict("os.environ", _FIRST_PARTY_PROVIDER_ENV):
                 run_validate_postpass(
                     target=tmp, agentic_out_dir=tmp, analysis_report=report,
@@ -718,18 +693,9 @@ class ValidatePostpassTests(unittest.TestCase):
             self.assertIn("mcp-proxy.anthropic.com", hosts)
             self.assertIn("downloads.claude.ai", hosts)
             self.assertEqual(kw.get("caller_label"), "agentic-validate")
-            # readable_paths must include ~/.claude + RAPTOR_DIR + the
-            # prior phases' agentic_out_dir (validate reads back what
-            # earlier stages wrote).
-            paths = kw.get("readable_paths") or []
-            self.assertTrue(any(p.endswith("/.claude") for p in paths),
-                            f"missing ~/.claude in readable_paths: {paths!r}")
-            # Assert the actual module-derived path, not a "raptor"
-            # substring — the repo dir is not always named raptor
-            # (worktrees, CI checkouts).
-            from core.orchestration.agentic_passes import _RAPTOR_DIR
-            self.assertIn(str(_RAPTOR_DIR), paths,
-                          f"missing RAPTOR_DIR in readable_paths: {paths!r}")
+            self.assertNotIn("readable_paths", kw)
+            self.assertEqual(kw["env"]["RAPTOR_DIR"], "/opt/raptor")
+            self.assertEqual(kw["context_dirs"], [tmp.resolve()])
 
     def test_skips_when_lifecycle_start_fails(self):
         with TemporaryDirectory() as tmp:
@@ -1563,8 +1529,7 @@ class RuleOfTwoTests(unittest.TestCase):
 
     def test_understand_passes_gate_when_human(self):
         h, s = self._legs(human=True, sandbox=False)
-        with h, s, mock_module_attribute(_discovery_imports, 'shutil', 'which', return_value=None
-        ):
+        with h, s, patch("core.sandbox.check_agent_vm_available", return_value=False):
             result = run_understand_prepass(
                 target=Path("scratch/nonexistent-target"),
                 agentic_out_dir=Path("scratch/nonexistent-out"),
@@ -1572,20 +1537,19 @@ class RuleOfTwoTests(unittest.TestCase):
         # Past the gate (no Rule-of-Two block), fails at the next check.
         self.assertFalse(result.ran)
         self.assertNotIn("Rule of Two", result.skipped_reason or "")
-        self.assertIn("claude not on PATH", result.skipped_reason)
+        self.assertIn("Agent VM unavailable", result.skipped_reason)
 
     def test_understand_passes_gate_when_sandboxed_noninteractive(self):
         # The new capability: CI/cron with containment runs the pass.
         h, s = self._legs(human=False, sandbox=True)
-        with h, s, mock_module_attribute(_discovery_imports, 'shutil', 'which', return_value=None
-        ):
+        with h, s, patch("core.sandbox.check_agent_vm_available", return_value=False):
             result = run_understand_prepass(
                 target=Path("scratch/nonexistent-target"),
                 agentic_out_dir=Path("scratch/nonexistent-out"),
             )
         self.assertFalse(result.ran)
         self.assertNotIn("Rule of Two", result.skipped_reason or "")
-        self.assertIn("claude not on PATH", result.skipped_reason)
+        self.assertIn("Agent VM unavailable", result.skipped_reason)
 
     def test_validate_passes_gate_when_sandboxed_noninteractive(self):
         with TemporaryDirectory() as tmp:
@@ -1593,9 +1557,7 @@ class RuleOfTwoTests(unittest.TestCase):
             report = tmp / "report.json"
             report.write_text('{"results": []}')
             h, s = self._legs(human=False, sandbox=True)
-            with h, s, mock_module_attribute(_discovery_imports, 'shutil', 'which',
-                return_value=None,
-            ):
+            with h, s, patch("core.sandbox.check_agent_vm_available", return_value=False):
                 result = run_validate_postpass(
                     target=Path("scratch/nonexistent-target"),
                     agentic_out_dir=tmp,

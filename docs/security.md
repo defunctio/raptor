@@ -150,16 +150,14 @@ injection surviving the envelope could write backdoors, modify Semgrep
 rules, overwrite reports, plant malicious code, or exfiltrate
 credentials.
 
-**Defences:** The Rule of Two gate requires a human in the loop **or**
-an effective sandbox for `--validate` and `--understand` agentic
-passes: only the non-interactive-AND-no-sandbox quadrant is blocked.
-The human-attended probe requires a controlling TTY with recent
-activity (`RAPTOR_HITL_TTY_MAX_AGE_S`, default 24 h -- see
-[environment.md](environment.md)), so a detached/nohup'd session does
-not count as attended indefinitely. In interactive mode, every
-`Write`/`Bash` action surfaces a permission prompt. The
-[sandbox](sandbox.md) isolates child processes so they cannot write
-outside `OUTPUT_DIR` even if the LLM instructs them to.
+The Rule of Two gate accepts a human in the loop or an available agent VM
+for `--validate` and `--understand`. The human-attended probe requires a
+controlling TTY with recent activity (`RAPTOR_HITL_TTY_MAX_AGE_S`, default
+24 h, see [environment.md](environment.md)). Passing this gate never waives
+the [VM requirement](agent-vm.md). Each delegated process sees a copy of
+the approved inputs. Only the host publishes validated new reports.
+The guest can still disclose information to its approved provider and
+can read credentials explicitly passed in `env` mode.
 
 ### 7. Direct libexec Invocation
 

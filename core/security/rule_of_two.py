@@ -304,48 +304,15 @@ def _session_has_human_terminal() -> bool:
 
 
 def _sandbox_will_contain() -> bool:
-    """True if the untrusted-dispatch sandbox will actually confine the sub-agent.
+    """Only the VM can satisfy containment for a delegated skill pass.
 
-    The understand/validate sub-agent runs under ``run_untrusted_networked``,
-    whose threat is a prompt-injected agent writing/exec-ing outside its run
-    dir. "Contained" therefore means **filesystem confinement is in force**,
-    which requires all of:
-
-      1. the operator hasn't disabled the sandbox (--no-sandbox), AND
-      2. the *effective profile* actually engages filesystem confinement —
-         i.e. ``use_landlock`` is set for that profile. ``none`` and
-         ``network-only`` both have ``use_landlock=False`` (network-only
-         restricts egress but leaves the filesystem open), so neither
-         counts, AND
-      3. the platform can enforce it — Landlock on Linux, Seatbelt on macOS.
-
-    Fail-closed: any uncertainty (unknown profile, import error, capability
-    probe failure) returns False, so the pass falls back to requiring a human
-    terminal rather than running unconfined. Checking the profile's declared
-    intent — not just kernel capability — closes the network-only fail-open
-    where Landlock is available but the chosen profile doesn't use it.
+    This is an admission check. The launcher independently requires the
+    guest handshake, even with a human present or host sandboxing disabled.
     """
     try:
-        from core.sandbox import state
-        from core.sandbox.profiles import DEFAULT_PROFILE, PROFILES
-
-        if bool(getattr(state, "_cli_sandbox_disabled", False)):
-            return False
-        profile_name = getattr(state, "_cli_sandbox_profile", None) or DEFAULT_PROFILE
-        profile = PROFILES.get(profile_name)
-        # Unknown profile or one that doesn't engage filesystem confinement
-        # (none, network-only) → not contained for this purpose.
-        if not profile or not profile.get("use_landlock"):
-            return False
-
-        from core.sandbox.context import (
-            check_landlock_available,
-            check_seatbelt_available,
-        )
-        if sys.platform == "darwin":
-            return bool(check_seatbelt_available())
-        return bool(check_landlock_available())
-    except Exception:  # noqa: BLE001
+        from core.sandbox import check_agent_vm_available
+        return check_agent_vm_available()
+    except Exception:
         return False
 
 
@@ -420,19 +387,11 @@ def require_human_or_sandbox_for_agentic_pass(pass_name: str) -> None:
       * **human-attended session** — the operator asked for this at a terminal
         (detected by walking the process tree for a controlling terminal,
         since Claude Code detaches the TTY from tool subprocesses), OR
-      * **effective sandbox** — run_untrusted_networked confines the
-        sub-agent's writes to target + run dir, proxies network, and applies
-        Landlock/seccomp.
+      * **agent VM** — a disposable machine with private storage and a
+        fixed relay for model traffic. Host profiles cannot substitute.
 
-    Blocks ONLY when NEITHER holds: a non-interactive run (CI/cron/SDK) that
-    also disabled the sandbox or runs where it can't be enforced. That single
-    quadrant — untrusted input + write/exec with no human and no containment —
-    is the genuine Rule-of-Two danger zone::
-
-                     | sandbox effective | sandbox off / unavailable
-        -------------+-------------------+--------------------------
-        interactive  |      allow        |        allow
-        non-interact |      allow        |        BLOCK
+    The human exception satisfies this policy gate only. Dispatch itself
+    always requires the VM.
 
     Args:
         pass_name: "understand" or "validate" — for the error message.
@@ -441,11 +400,8 @@ def require_human_or_sandbox_for_agentic_pass(pass_name: str) -> None:
         return
     msg = (
         f"--{pass_name} dispatches an autonomous agent with Write and Bash "
-        f"over untrusted target code, which requires either a human-attended "
-        f"session or an effective sandbox — this run has neither: it is "
-        f"non-interactive AND the sandbox is disabled or unavailable "
-        f"(Rule of Two: untrusted input + write access). Re-run with the "
-        f"sandbox enabled, or from an interactive session, to use "
-        f"--{pass_name}."
+        f"over untrusted target code. This non-interactive run requires "
+        f"an effective sandbox (Rule of Two). The agent VM is unavailable. "
+        f"See docs/agent-vm.md."
     )
     raise NonInteractiveError(msg)

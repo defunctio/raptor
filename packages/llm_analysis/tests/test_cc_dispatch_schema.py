@@ -14,8 +14,8 @@ Covers two invoke_cc_simple properties:
 
 from __future__ import annotations
 
-import contextlib
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -53,13 +53,12 @@ class TestSchemaNormalisedForCCTransport:
         # Abort the invocation right after config construction — the
         # sandbox-launch failure path returns a graceful error result,
         # so the test never spawns anything.
-        def _raise(config):
+        def _raise(config, **kwargs):
             raise FileNotFoundError("stop after config capture")
 
-        monkeypatch.setattr(cc_dispatch, "system_prompt_file_for", _raise)
-        result = cc_dispatch.invoke_cc_simple(
-            "prompt", schema, "/tmp/repo", "claude", "/tmp/out",
-        )
+        monkeypatch.setattr(cc_dispatch, "run_cc_agent", _raise)
+        with tempfile.TemporaryDirectory() as repo:
+            result = cc_dispatch.invoke_cc_simple("prompt", schema, repo, "claude", repo)
         assert "error" in result.result  # graceful abort, as arranged
         assert len(recorder.configs) == 1
         return recorder.configs[0].json_schema
@@ -104,30 +103,14 @@ class TestSchemaNormalisedForCCTransport:
 
 class TestDebugFilesUniquePerInvocation:
     def _invoke_failing(self, monkeypatch, out_dir):
-        @contextlib.contextmanager
-        def _no_prompt_file(config):
-            yield None
-
-        monkeypatch.setattr(cc_dispatch, "system_prompt_file_for",
-                            _no_prompt_file)
-        monkeypatch.setattr(cc_dispatch, "build_cc_command",
-                            lambda config, system_prompt_file=None: ["true"])
-
-        import core.llm.cc_proxy_hosts as proxy_hosts
-        monkeypatch.setattr(proxy_hosts, "proxy_hosts_for_cc_dispatch",
-                            lambda claude_bin: [])
-        monkeypatch.setattr(proxy_hosts, "readable_paths_for_cc_dispatch",
-                            lambda claude_bin: [])
-
-        import core.sandbox as sandbox
         monkeypatch.setattr(
-            sandbox, "run_untrusted_networked",
+            cc_dispatch, "run_cc_agent",
             lambda *a, **kw: SimpleNamespace(
                 returncode=1, stdout="child stdout", stderr="child stderr",
             ),
         )
         return cc_dispatch.invoke_cc_simple(
-            "prompt", None, "/tmp/repo", "claude", str(out_dir),
+            "prompt", None, str(out_dir), "claude", str(out_dir),
         )
 
     def test_two_failures_write_distinct_debug_files(self, monkeypatch, tmp_path):

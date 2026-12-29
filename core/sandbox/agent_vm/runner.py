@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import os
 import shutil
 import socket
 import subprocess
@@ -85,8 +86,14 @@ def _route(
 ) -> Iterator[str]:
     """Provide the relay a single fixed destination, never a guest-selected one."""
     if dispatcher is not None:
-        if dispatcher.name != "llm-child.sock" or dispatcher.is_symlink() or not dispatcher.is_socket():
+        if (not dispatcher.is_absolute() or dispatcher.name != "llm-child.sock"
+                or dispatcher.is_symlink() or not dispatcher.is_socket()):
             raise SandboxSetupError("Agent VM requires the dispatcher child socket")
+        directory_info = dispatcher.parent.stat()
+        socket_info = dispatcher.lstat()
+        if (directory_info.st_uid != os.geteuid() or directory_info.st_mode & 0o077
+                or socket_info.st_uid != os.geteuid() or socket_info.st_nlink != 1):
+            raise SandboxSetupError("Unsafe dispatcher socket or directory")
         yield str(dispatcher)
         return
 
@@ -132,6 +139,10 @@ def run_agent_vm(
     The caller declares the input roots and optional run directory. There is
     no writable host share. Read-only delegations have no output capability.
     """
+    # Preserve the same negative admission guard as run_untrusted_networked.
+    # It must run before any input or credentials can enter a guest.
+    from core.security._journal_execution_policy import refuse_unsupported_original_journal_execution
+    refuse_unsupported_original_journal_execution()
     if not cmd or cmd[0] != wire.AGENT or not math.isfinite(timeout) or timeout <= 0:
         raise SandboxSetupError("Invalid agent VM command or timeout")
     vm = _runtime()
@@ -147,7 +158,9 @@ def run_agent_vm(
                 if path is None:
                     continue
                 if path in roots:
-                    raise wire.ProtocolError("overlapping agent VM grants")
+                    if path == output:
+                        raise wire.ProtocolError("overlapping agent VM grants")
+                    continue  # Duplicate read-only grants need only one copy.
                 if any(p.is_relative_to(path) for p in (vm.kernel, vm.initrd, vm.qemu)):
                     raise wire.ProtocolError("VM runtime inside a snapshot root")
                 roots[path] = roots_stack.enter_context(owned_fd(open_root(path)))

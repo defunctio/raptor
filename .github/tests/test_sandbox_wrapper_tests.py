@@ -302,3 +302,16 @@ def test_discovery_keeps_the_declared_legitimate_homes_out(tmp_path):
         (tmp_path / home / 'mod.py').write_text(body)
     (tmp_path / 'packages/sca/test_mod.py').write_text(body)
     assert inventory.discover_wrappers(tmp_path) == {}
+
+
+@pytest.mark.parametrize("statement, call", [
+    ("from core.sandbox import run_agent_vm as boot", "boot"),
+    ("from core.sandbox.agent_vm import runner", "runner.run_agent_vm"),
+    ("from core.llm.cc_agent import run_cc_agent as delegate", "delegate"),
+    ("from core.llm import cc_agent as isolated", "isolated.run_cc_agent"),
+    ("import core.llm.cc_agent", "core.llm.cc_agent.run_cc_agent"),
+])
+def test_vm_policy_callers_are_inventoried(tmp_path, statement, call):
+    source = tmp_path / "owner.py"
+    source.write_text(f"{statement}\ndef dispatch():\n    return {call}()\n")
+    assert inventory.policy_entrypoints(source) == ["dispatch"]

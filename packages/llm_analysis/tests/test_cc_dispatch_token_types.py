@@ -9,8 +9,6 @@ from packages.llm_analysis.orchestrator import CostTracker
 def test_cc_token_metadata_is_integer_before_aggregate_accounting(
     tmp_path, monkeypatch, cc_spawn_machinery_enabled,
 ):
-    import core.sandbox as sandbox
-    from core.llm import cc_proxy_hosts
 
     usage = iter(({"input_tokens": "2", "output_tokens": "1"},
                   {"input_tokens": 2, "output_tokens": 1}))
@@ -20,10 +18,7 @@ def test_cc_token_metadata_is_integer_before_aggregate_accounting(
                     "total_cost_usd": 0.25, "usage": next(usage)}
         return SimpleNamespace(returncode=0, stdout=json.dumps(envelope), stderr="")
 
-    monkeypatch.setattr(sandbox, "run_untrusted_networked", run)
-    monkeypatch.setattr(cc_dispatch, "cc_subprocess_env", lambda **kwargs: {})
-    monkeypatch.setattr(cc_proxy_hosts, "readable_paths_for_cc_dispatch", lambda *args: [])
-    monkeypatch.setattr(cc_proxy_hosts, "proxy_hosts_for_cc_dispatch", lambda *args: [])
+    monkeypatch.setattr(cc_dispatch, "run_cc_agent", run)
     repo = tmp_path / "repo"
     repo.mkdir()
     out = tmp_path / "out"

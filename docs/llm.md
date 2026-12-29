@@ -58,6 +58,11 @@ See [dependencies](dependencies.md) for SDK installation.
 
 ### Claude Code transport
 
+The host CLI transport described here handles tool-free model calls.
+RAPTOR runs tool-enabled delegations in [disposable VMs](agent-vm.md)
+with their own Linux CLI and credential route. A working interactive
+login alone does not provision the guest.
+
 When no other provider is configured but the `claude` CLI is on PATH,
 RAPTOR dispatches LLM calls through `claude -p` subprocesses. By
 default children are pinned via `--model` to the backend-resolved

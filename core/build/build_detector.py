@@ -1866,40 +1866,16 @@ print(f"Compiled {{ok}}/{{total}} files ({{fail}} failed)")
         - CC cannot modify the build script or execute commands
         - Invalid/malicious flags are silently rejected
         """
-        import shutil as _shutil
+        from core.llm.cc_adapter import CCDispatchConfig, cc_transport_disabled, strip_json_fences
+        from core.llm.cc_agent import GUEST_AGENT, run_cc_agent
         from core.llm.litellm_migration import COMMAND, migration_required
+        from core.sandbox import check_agent_vm_available
+
         if migration_required() is not None:
             logger.info("  Skipping CC flag inference until `%s` has run", COMMAND)
             return None
-        claude_bin = _shutil.which("claude")
-        if not claude_bin:
-            return None
-        # Path allowlist for the resolved claude binary. `which` walks
-        # PATH, which an untrusted target repo could influence —
-        # `direnv`-style `.envrc`, a `pyproject.toml` build hook, or
-        # a Makefile that calls into the build_detector flow can
-        # prepend a malicious dir to PATH. The resolved absolute
-        # path must come from a known install location so an injected
-        # `claude` shim in the target repo doesn't get executed under
-        # CC's allowlisted-tool model.
-        try:
-            real_claude = os.path.realpath(claude_bin)
-        except OSError:
-            return None
-        allowed_prefixes = (
-            "/usr/local/bin/",
-            "/usr/bin/",
-            "/opt/",
-            os.path.expanduser("~/.local/bin/"),
-            os.path.expanduser("~/.npm-global/bin/"),
-            "/snap/",
-            "/home/linuxbrew/.linuxbrew/bin/",
-            "/opt/homebrew/bin/",
-        )
-        if not any(real_claude.startswith(p) for p in allowed_prefixes):
-            logger.info(
-                "  Skipping CC flag inference — `claude` resolves to %r which is outside the install-location allowlist. If this is a legitimate location, add it to _cc_suggest_flags' `allowed_prefixes`.", real_claude
-            )
+        if (cc_transport_disabled() or os.environ.get("RAPTOR_NO_CLAUDE")
+                or not check_agent_vm_available()):
             return None
 
         failure_sample = "\n".join(
@@ -1941,12 +1917,8 @@ print(f"Compiled {{ok}}/{{total}} files ({{fail}} failed)")
         )
         prompt = next(m.content for m in bundle.messages if m.role == "user")
 
-        # Held-handle trust check: keep the observation fd open across the
-        # dispatch-config staging below and re-bracket it immediately before
-        # the sandboxed `claude` spawn, so a repo swapped in after the
-        # verdict cannot ride a stale "trusted" result into the child. The
-        # fd is O_CLOEXEC and never crosses into the spawned CLI — the
-        # sandbox re-walks the spelling for its binds.
+        # Recheck after preparing the command and again after copying the
+        # snapshot, before allowing the guest to run the CLI.
         from core.security.cc_trust import open_cc_trust_check
         held = open_cc_trust_check(str(self.repo_path))
         if held.refused:
@@ -1958,90 +1930,19 @@ print(f"Compiled {{ok}}/{{total}} files ({{fail}} failed)")
 
         try:
             logger.info("  Asking Claude Code for additional compiler flags...")
-            from core.llm.cc_adapter import (
-                CCDispatchConfig,
-                build_cc_command,
-                cc_subprocess_env,
-                strip_json_fences,
-                system_prompt_file_for,
-            )
+            target = self.repo_path.resolve()
             config = CCDispatchConfig(
-                claude_bin=claude_bin,
-                tools="Read,Grep,Glob",
-                add_dirs=(str(self.repo_path),),
-                budget_usd="2.00",
-                timeout_s=180,
-                capture_json_envelope=False,
+                claude_bin=GUEST_AGENT, tools="Read,Grep,Glob",
+                add_dirs=(str(target),), budget_usd="2.00",
+                timeout_s=180, capture_json_envelope=False,
             )
-            repo_path = str(self.repo_path)
-            # Route hostname allowlist through cc_proxy_hosts so this
-            # site picks up the same calibrate-aware policy as
-            # cc_dispatch's main entry point — operator override,
-            # calibrated SandboxProfile, then provider-aware fallback.
-            # Pre-migration this hardcoded ``api.anthropic.com``,
-            # which silently broke Bedrock / Vertex / Azure /
-            # custom-endpoint setups. The downstream client is
-            # ``claude`` either way, so the policy is identical.
-            from core.llm.cc_proxy_hosts import (
-                proxy_hosts_for_cc_dispatch,
-                readable_paths_for_cc_dispatch,
+            if held.recheck():
+                logger.info("Skipping CC flag inference — target changed during the Claude Code config trust check")
+                return None
+            result = run_cc_agent(
+                config, target=target, prompt=prompt,
+                caller_label="codeql-build-detect", recheck=held.recheck,
             )
-            # env: backend overlay (CLAUDE_CODE_*/ANTHROPIC_*/AWS_*) so a
-            # Bedrock/Vertex-backed CLI child can authenticate; the
-            # sandbox's proxy env still overrides HTTPS_PROXY.
-            #
-            # System prompt (when the config carries one) rides a 0600
-            # tempfile + --system-prompt-file — never in the child's
-            # world-readable /proc/<pid>/cmdline (see
-            # build_cc_command's hygiene contract). Spawn AND wait
-            # stay inside the CM; the file path joins readable_paths
-            # because restrict_reads=True keeps TMPDIR outside the
-            # sandbox's read allowlist.
-            with system_prompt_file_for(config) as _sys_prompt_path:
-                readable_paths = readable_paths_for_cc_dispatch(claude_bin)
-                if _sys_prompt_path is not None:
-                    readable_paths = [*readable_paths, str(_sys_prompt_path)]
-                if held.recheck():
-                    logger.info(
-                        "  Skipping CC flag inference — target repo changed "
-                        "during the Claude Code config trust check (swapped "
-                        "after the verdict, before dispatch)."
-                    )
-                    return None
-                held.close()
-                result = _sandbox_run(
-                    build_cc_command(
-                        config, system_prompt_file=_sys_prompt_path,
-                    ),
-                    target=repo_path, output=repo_path,
-                    # mint_aws_credentials: sandboxed child (see
-                    # cc_adapter._mint_child_aws_credentials) — an IAM-role
-                    # Bedrock host leaves it credential-starved otherwise.
-                    env=cc_subprocess_env(mint_aws_credentials=True),
-                    use_egress_proxy=True,
-                    # The CC child reads the UNTRUSTED repo (add_dirs +
-                    # Read/Grep/Glob) and its prompt embeds untrusted
-                    # compiler stderr — repo content can steer what the
-                    # child does, so this is repo-influenced egress and
-                    # must use the netns tier (00015 doctrine, same as
-                    # the sca agent's CC dispatches). On a netns-less
-                    # host the SandboxSetupError is swallowed by this
-                    # method's except handler and flag inference is
-                    # skipped rather than run through the weaker tier.
-                    require_proxy_netns=True,
-                    proxy_hosts=proxy_hosts_for_cc_dispatch(claude_bin),
-                    # Read confinement, same posture as the other CC
-                    # dispatch sites (skill_dispatch, the sub-agent
-                    # dispatcher): the child carries backend credentials
-                    # in env and reads hostile repo content + compiler
-                    # stderr, so on Landlock-only hosts restrict_reads is
-                    # what keeps prompt-steered Read/Grep/Glob away from
-                    # $HOME and /proc beyond the calibrated CLI floor.
-                    restrict_reads=True,
-                    readable_paths=readable_paths,
-                    caller_label="codeql-build-detect",
-                    input=prompt, capture_output=True, text=True, timeout=180,
-                )
             if result.returncode != 0 or not result.stdout.strip():
                 return None
 
@@ -2121,13 +2022,13 @@ print(f"Compiled {{ok}}/{{total}} files ({{fail}} failed)")
                 logger.info("  CC suggested %d includes, %d defines", len(includes), len(defines))
                 return {"includes": includes, "defines": defines}
 
+        except SandboxSetupError as exc:
+            logger.warning("Skipping CC flag inference — agent VM setup failed: %s", exc)
         except subprocess.TimeoutExpired:
             logger.info("  CC flag suggestion timed out (180s)")
         except Exception as e:  # noqa: BLE001 — CC suggestion is best-effort enrichment
             logger.debug("CC flag suggestion failed: %s", e)
         finally:
-            # Idempotent — the happy path already closed before the spawn;
-            # this covers the recheck-refusal return and every error exit.
             held.close()
 
         return None

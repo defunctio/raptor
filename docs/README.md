@@ -125,6 +125,7 @@ The catalogue below preserves each command's maturity status. See the
 | [CVE Environment Builder](cve-env.md) | Agentic pre-patch environment build + verify; core/env provisioning API |
 | [Frida](frida.md) | Dynamic instrumentation |
 | [ZKPoX](zkpox.md) | Proof of exploit: witness eligibility, bundles, sandboxed reproduction |
+| [Agent VMs](agent-vm.md) | Install the guest image, configure credentials and test disposable agent VMs |
 | [Sandbox](sandbox.md) | Process isolation and sandboxing |
 | [WSL](wsl.md) | Running under WSL2: Landlock routes, Windows-interop mounts, tool notes |
 | [Agent Security](agent-security.md) | Agent capabilities, tool boundaries, network controls and human approval |

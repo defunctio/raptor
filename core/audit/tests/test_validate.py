@@ -25,26 +25,6 @@ from core.audit.validate import (
 from core.testing.module_bindings import patch_module_attribute
 
 
-import shutil
-from types import ModuleType
-from core.testing.module_views import scoped_function_imports
-
-_discovery_imports = ModuleType("dispatch_discovery_imports")
-
-
-@pytest.fixture(autouse=True)
-def _owned_discovery_imports(monkeypatch):
-    from core.llm import cc_adapter
-
-    with scoped_function_imports(cc_adapter, ("resolve_claude_cli",), {"shutil": shutil}) as imports:
-        try:
-            monkeypatch.setitem(globals(), "_discovery_imports", imports)
-            yield
-        finally:
-            monkeypatch.undo()
-
-
-
 @pytest.fixture(autouse=True)
 def _isolate_subprocess_run_patches(monkeypatch):
     """Keep subprocess run mocks on consumer-owned module bindings."""
@@ -366,8 +346,9 @@ class TestBuildPrompt:
 # as the first gate and mask the reasons they pin, so it is cleared.
 @pytest.mark.usefixtures("cc_spawn_machinery_enabled")
 class TestDispatchValidate:
-    def test_skipped_without_claude(self, tmp_path, monkeypatch):
-        patch_module_attribute(monkeypatch, _discovery_imports, 'shutil', 'which', lambda _: None)
+    def test_skipped_without_vm(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("core.security.rule_of_two._session_has_human_terminal", lambda: True)
+        monkeypatch.setattr("core.sandbox.check_agent_vm_available", lambda: False)
 
         postpass = _dispatch_validate(
             target_path=tmp_path,
@@ -377,11 +358,9 @@ class TestDispatchValidate:
         )
 
         assert not postpass.ran
-        assert "claude not on PATH" in postpass.skipped_reason
+        assert "Agent VM unavailable" in postpass.skipped_reason
 
     def test_skipped_on_rule_of_two(self, tmp_path, monkeypatch):
-        patch_module_attribute(monkeypatch, _discovery_imports, 'shutil', 'which', lambda _: "/usr/bin/claude")
-
         from core.security.rule_of_two import NonInteractiveError
         def mock_require(*args, **kwargs):
             raise NonInteractiveError("no sandbox")
@@ -402,8 +381,6 @@ class TestDispatchValidate:
 
     def test_never_raises(self, tmp_path, monkeypatch):
         """Dispatch failures must not break the audit pipeline."""
-        patch_module_attribute(monkeypatch, _discovery_imports, 'shutil', 'which', lambda _: "/usr/bin/claude")
-
         def boom(*args, **kwargs):
             raise RuntimeError("kaboom")
         import core.audit.validate as mod
@@ -479,7 +456,7 @@ class TestSandboxSetupRetry:
         from core.orchestration.skill_dispatch import SkillDispatchResult
         calls = self._patch_dispatch(monkeypatch, [
             SkillDispatchResult(ran=False,
-                                skipped_reason="claude not on PATH"),
+                                skipped_reason="Agent VM unavailable"),
         ])
         postpass = _dispatch_validate(
             target_path=tmp_path, audit_out_dir=tmp_path,
@@ -487,7 +464,7 @@ class TestSandboxSetupRetry:
         )
         assert len(calls) == 1
         assert not postpass.ran
-        assert postpass.skipped_reason == "claude not on PATH"
+        assert postpass.skipped_reason == "Agent VM unavailable"
 
     def test_success_dispatches_once(self, tmp_path, monkeypatch):
         from core.orchestration.skill_dispatch import SkillDispatchResult
@@ -598,15 +575,15 @@ class TestDispatchGates:
 
     def test_trusted_repo_passes_gate(self, tmp_path, monkeypatch):
         # Positive control: gate open -> falls through to the next
-        # check (claude not on PATH here).
+        # check (Agent VM unavailable here).
         self._open_rule_of_two(monkeypatch)
         monkeypatch.setattr(
             "core.security.cc_trust.check_repo_claude_trust",
             lambda repo_path, trust_override=None: False,
         )
         monkeypatch.setattr(
-            "core.llm.cc_adapter.resolve_claude_cli",
-            lambda explicit=None: None,
+            "core.sandbox.check_agent_vm_available",
+            lambda: False,
         )
         postpass = _dispatch_validate(
             target_path=tmp_path,
@@ -615,7 +592,7 @@ class TestDispatchGates:
             findings_count=3,
         )
         assert not postpass.ran
-        assert "claude not on PATH" in postpass.skipped_reason
+        assert "Agent VM unavailable" in postpass.skipped_reason
 
     def test_launch_oserror_reported_as_launch_failure(
             self, tmp_path, monkeypatch):
@@ -629,10 +606,6 @@ class TestDispatchGates:
         monkeypatch.setattr(
             "core.security.cc_trust.check_repo_claude_trust",
             lambda repo_path, trust_override=None: False,
-        )
-        monkeypatch.setattr(
-            "core.llm.cc_adapter.resolve_claude_cli",
-            lambda explicit=None: "/fake/claude",
         )
         # cc_subprocess_env mints scoped AWS child credentials via a
         # REAL botocore/STS call — with proxy env scrubbed (per-dir
@@ -662,10 +635,9 @@ class TestDispatchGates:
 
         with mock_module_attribute(_mock_owner('core.orchestration.skill_dispatch'), 'subprocess', 'run',
                    side_effect=_lifecycle), \
-             patch("core.orchestration.skill_dispatch."
-                   "run_untrusted_networked", side_effect=_sandbox), \
-             patch("core.llm.cc_probe.probe_cc_session_model",
-                   return_value="fake-model"):
+             patch("core.sandbox.run_agent_vm", side_effect=_sandbox), \
+             patch("core.sandbox.check_agent_vm_available",
+                   return_value=True):
             postpass = _dispatch_validate(
                 target_path=tmp_path,
                 audit_out_dir=tmp_path,

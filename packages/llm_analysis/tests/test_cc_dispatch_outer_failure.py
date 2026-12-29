@@ -10,8 +10,6 @@ from packages.llm_analysis.orchestrator import CostTracker
 def test_outer_failure_with_structured_payload_remains_failed(
     tmp_path, monkeypatch, cc_spawn_machinery_enabled,
 ):
-    import core.sandbox as sandbox
-    from core.llm import cc_proxy_hosts
 
     flags = iter(({"is_error": True}, {"is_error": "true"},
                   {"error": "owned terminal failure"},
@@ -23,10 +21,7 @@ def test_outer_failure_with_structured_payload_remains_failed(
                     "usage": {"input_tokens": 2, "output_tokens": 1}, **next(flags)}
         return SimpleNamespace(returncode=0, stdout=json.dumps(envelope), stderr="")
 
-    monkeypatch.setattr(sandbox, "run_untrusted_networked", run)
-    monkeypatch.setattr(cc_dispatch, "cc_subprocess_env", lambda **kwargs: {})
-    monkeypatch.setattr(cc_proxy_hosts, "readable_paths_for_cc_dispatch", lambda *args: [])
-    monkeypatch.setattr(cc_proxy_hosts, "proxy_hosts_for_cc_dispatch", lambda *args: [])
+    monkeypatch.setattr(cc_dispatch, "run_cc_agent", run)
     repo = tmp_path / "repo"
     repo.mkdir()
     out = tmp_path / "out"

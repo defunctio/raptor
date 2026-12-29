@@ -11535,17 +11535,9 @@ def run_untrusted_networked(
     (``CLAUDECODE`` / ``_RAPTOR_TRUSTED`` stripped from the child
     env) for the same reasons.
 
-    ``keep_trust_markers=True`` opts OUT of that strip for RAPTOR's
-    own Claude Code skill dispatches (``core.orchestration.
-    skill_dispatch``): the spawned CLI is RAPTOR's trusted binary
-    operating on the same operator-approved run — its whole job is to
-    drive ``libexec/`` helpers whose preamble refuses callers without
-    a marker — and the dispatch is already gated by cc-trust and the
-    rule-of-two before it reaches this helper. The markers only pass
-    through when the PARENT actually holds them (an untrusted parent
-    has nothing to propagate). NEVER set this for commands derived
-    from target-repo content; ``run_untrusted`` deliberately has no
-    such opt-out.
+    ``keep_trust_markers=True`` retains markers the parent already holds.
+    Do not enable this for commands derived from target content. Delegated
+    agents use the separate ``run_agent_vm`` path.
 
     ``loopback_unix_bridges`` — mapping of ``{port: unix_socket_path}``
     relayed INSIDE the child's empty network namespace: the child
@@ -11560,9 +11552,7 @@ def run_untrusted_networked(
     loopback traffic goes direct instead of dying at the CONNECT
     proxy's loopback rejection.
 
-    Callers: Claude Code sub-agent dispatch (packages/llm_analysis/
-    cc_dispatch.py, core/orchestration/agentic_passes.py,
-    core/audit/validate.py), git network operations
+    Callers include git network operations
     (core/git/clone.py), the BigQuery query child
     (libexec/raptor-bq-query → core/forensics/bq_query.py), and other
     hostname-allowlisted egress consumers; see THREAT_MODEL.md.

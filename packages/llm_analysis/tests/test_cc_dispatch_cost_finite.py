@@ -9,8 +9,6 @@ from packages.llm_analysis.orchestrator import _finalize_results_for_emit, _merg
 
 
 def test_cc_cost_metadata_stays_finite_through_schema_and_artifact(tmp_path, monkeypatch, cc_spawn_machinery_enabled):
-    import core.sandbox as sandbox
-    from core.llm import cc_proxy_hosts
 
     schema = {"type": "object", "properties": {
         "finding_id": {"type": "string"},
@@ -29,10 +27,7 @@ def test_cc_cost_metadata_stays_finite_through_schema_and_artifact(tmp_path, mon
         }}
         return SimpleNamespace(returncode=0, stdout=json.dumps(envelope), stderr="")
 
-    monkeypatch.setattr(sandbox, "run_untrusted_networked", run)
-    monkeypatch.setattr(cc_dispatch, "cc_subprocess_env", lambda **kwargs: {})
-    monkeypatch.setattr(cc_proxy_hosts, "readable_paths_for_cc_dispatch", lambda *args: [])
-    monkeypatch.setattr(cc_proxy_hosts, "proxy_hosts_for_cc_dispatch", lambda *args: [])
+    monkeypatch.setattr(cc_dispatch, "run_cc_agent", run)
     repo = tmp_path / "repo"
     repo.mkdir()
     for label, current_cost, expected in (

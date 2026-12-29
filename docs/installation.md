@@ -29,10 +29,11 @@ guide](python-cli.md#running-fully-standalone-no-claude-code).
 - **Semgrep** (`uv tool install semgrep`) for source scanning. Standalone SCA does not
   require it. CodeQL is optional but recommended.
 
-For the analysis dispatch layer (the LLM that analyses individual findings), Claude Code
-itself handles everything by default -- no extra API keys needed. If you want
-multi-model analysis (e.g. Claude + GPT + Gemini) or a fully local setup, you will need
-to configure the other provider(s). See [LLM providers](llm.md).
+Tool-enabled Claude Code delegations need a [guest image and QEMU](agent-vm.md).
+These jobs include per-finding Claude Code reviews, the shared skill passes
+and the build flag adviser. The guest has a private home. Configure a
+dispatcher or dedicated credential for it. Interactive sessions and tool-free
+[LLM provider](llm.md) requests have separate setup requirements.
 
 <!-- raptor:release-tag v3.1.0 -->
 

@@ -124,14 +124,14 @@ def _make_cc_result(finding_id, exploitable=True, score=0.85):
 
 
 def _mock_subprocess_ok(results_by_call):
-    """Create a run_untrusted_networked mock that returns the right result
+    """Create a run_agent_vm mock that returns the right result
     for each finding.
 
     ``results_by_call`` may be either:
 
     * a dict ``{finding_id: result_json}`` — preferred for parallel
       dispatch, matched against the prompt the test passes via
-      ``input=`` kwarg;
+      ``prompt=`` kwarg;
     * a list — legacy positional behaviour, returned in call order.
 
     Parallel orchestration dispatches findings in non-deterministic
@@ -151,7 +151,7 @@ def _mock_subprocess_ok(results_by_call):
             # prompt actually carries.
             result = MagicMock()
             result.returncode = 0
-            prompt = kwargs.get("input", "") or ""
+            prompt = kwargs.get("prompt", "") or ""
             chosen = None
             for marker, payload in results_by_call.items():
                 if marker in prompt:
@@ -290,8 +290,8 @@ class TestOrchestrate:
         cc_result = json.dumps(_make_cc_result("finding-001"))
 
         with patch.dict(os.environ, {"CLAUDECODE": "1"}), \
-             patch("core.llm.cc_adapter.resolve_claude_cli", return_value="/usr/bin/claude"), \
-             patch("core.sandbox.run_untrusted_networked",
+             patch("core.sandbox.check_agent_vm_available", return_value=True), \
+             patch("core.sandbox.run_agent_vm",
                    side_effect=_mock_subprocess_ok([cc_result])):
             result = orchestrate(
                 prep_report_path=report_path,
@@ -303,13 +303,13 @@ class TestOrchestrate:
         assert result["mode"] == "orchestrated"
 
     def test_no_claude_binary(self, tmp_path):
-        """No claude on PATH -> returns None with warning."""
+        """No agent VM -> returns None with warning."""
         report = _make_prep_report()
         report_path = tmp_path / "report.json"
         report_path.write_text(json.dumps(report))
 
         with patch.dict(os.environ, {"RAPTOR_DIR": os.environ["RAPTOR_DIR"]}, clear=True), \
-             patch("core.llm.cc_adapter.resolve_claude_cli", return_value=None):
+             patch("core.sandbox.check_agent_vm_available", return_value=None):
             result = orchestrate(
                 prep_report_path=report_path,
                 repo_path=tmp_path,
@@ -376,8 +376,8 @@ class TestOrchestrate:
         }
 
         with patch.dict(os.environ, {"RAPTOR_DIR": os.environ["RAPTOR_DIR"]}, clear=True), \
-             patch("core.llm.cc_adapter.resolve_claude_cli", return_value="/usr/bin/claude"), \
-             patch("core.sandbox.run_untrusted_networked",
+             patch("core.sandbox.check_agent_vm_available", return_value=True), \
+             patch("core.sandbox.run_agent_vm",
                    side_effect=_mock_subprocess_ok(cc_results)):
             result = orchestrate(
                 prep_report_path=report_path,
@@ -419,8 +419,8 @@ class TestOrchestrate:
         cc_results = [json.dumps(sloppy)]
 
         with patch.dict(os.environ, {"RAPTOR_DIR": os.environ["RAPTOR_DIR"]}, clear=True), \
-             patch("core.llm.cc_adapter.resolve_claude_cli", return_value="/usr/bin/claude"), \
-             patch("core.sandbox.run_untrusted_networked",
+             patch("core.sandbox.check_agent_vm_available", return_value=True), \
+             patch("core.sandbox.run_agent_vm",
                    side_effect=_mock_subprocess_ok(cc_results)):
             result = orchestrate(
                 prep_report_path=report_path,
@@ -455,7 +455,7 @@ class TestOrchestrate:
         report_path.write_text(json.dumps(report))
 
         with patch.dict(os.environ, {"RAPTOR_DIR": os.environ["RAPTOR_DIR"]}, clear=True), \
-             patch("core.llm.cc_adapter.resolve_claude_cli", return_value="/usr/bin/claude"):
+             patch("core.sandbox.check_agent_vm_available", return_value=True):
             result = orchestrate(
                 prep_report_path=report_path,
                 repo_path=tmp_path,
@@ -482,8 +482,8 @@ class TestOrchestrate:
             return result
 
         with patch.dict(os.environ, {"RAPTOR_DIR": os.environ["RAPTOR_DIR"]}, clear=True), \
-             patch("core.llm.cc_adapter.resolve_claude_cli", return_value="/usr/bin/claude"), \
-             patch("core.sandbox.run_untrusted_networked", side_effect=mock_run):
+             patch("core.sandbox.check_agent_vm_available", return_value=True), \
+             patch("core.sandbox.run_agent_vm", side_effect=mock_run):
             result = orchestrate(
                 prep_report_path=report_path,
                 repo_path=tmp_path,
@@ -1115,9 +1115,9 @@ class TestWeakenedDefenses:
         cc_result = json.dumps(_make_cc_result("finding-001"))
 
         with patch.dict(os.environ, {"RAPTOR_DIR": os.environ["RAPTOR_DIR"]}, clear=True), \
-             patch("core.llm.cc_adapter.resolve_claude_cli",
-                   return_value="/usr/bin/claude"), \
-             patch("core.sandbox.run_untrusted_networked",
+             patch("core.sandbox.check_agent_vm_available",
+                   return_value=True), \
+             patch("core.sandbox.run_agent_vm",
                    side_effect=_mock_subprocess_ok([cc_result])):
             result = orchestrate(
                 prep_report_path=report_path,
@@ -1211,9 +1211,9 @@ class TestDataflowValidationGate:
         report_path.write_text(json.dumps(report))
         cc_result = json.dumps(_make_cc_result("finding-001"))
         with patch.dict(os.environ, {"CLAUDECODE": "1"}), \
-             patch("core.llm.cc_adapter.resolve_claude_cli",
-                   return_value="/usr/bin/claude"), \
-             patch("core.sandbox.run_untrusted_networked",
+             patch("core.sandbox.check_agent_vm_available",
+                   return_value=True), \
+             patch("core.sandbox.run_agent_vm",
                    side_effect=_mock_subprocess_ok([cc_result])), \
              patch.object(dv_mod, "run_validation_pass",
                           return_value=None) as mock_run:
@@ -1257,9 +1257,9 @@ class TestDefenseTelemetryKey:
             return inner(cmd, **kw)
 
         with patch.dict(os.environ, {"CLAUDECODE": "1"}), \
-             patch("core.llm.cc_adapter.resolve_claude_cli",
-                   return_value="/usr/bin/claude"), \
-             patch("core.sandbox.run_untrusted_networked",
+             patch("core.sandbox.check_agent_vm_available",
+                   return_value=True), \
+             patch("core.sandbox.run_agent_vm",
                    side_effect=_side):
             # The session conftest sets the CC transport kill switch;
             # this harness needs the (mocked) dispatch to actually

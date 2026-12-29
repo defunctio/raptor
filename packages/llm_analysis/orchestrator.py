@@ -7,7 +7,7 @@ analysis, exploit generation, patch creation, consensus, and retry.
 
 Dispatch routing:
   - External LLM configured: parallel generate_structured() / generate()
-  - No external LLM + claude on PATH: claude -p sub-agents (via cc_dispatch)
+  - No external LLM + agent VM available: claude -p sub-agents (via cc_dispatch)
   - Neither: return None (manual review)
 
 If external LLM fails entirely, falls back to CC dispatch automatically.
@@ -783,7 +783,7 @@ def orchestrate(
 
     Dispatch routing:
     - llm_config provided (external LLM) -> parallel generate_structured()
-    - llm_config None + claude on PATH -> claude -p sub-agents
+    - llm_config None + agent VM available -> claude -p sub-agents
     - Neither -> return None
 
     If external LLM dispatch fails entirely, falls back to CC dispatch.
@@ -1179,11 +1179,10 @@ def orchestrate(
             print("  Use an external LLM (GEMINI_API_KEY, OPENAI_API_KEY) or remove the helpers to enable CC dispatch", file=sys.stderr)
             return None
 
-        from core.llm.cc_adapter import resolve_claude_cli
-        claude_bin = resolve_claude_cli()
-        if not claude_bin:
-            print("\n  ✗ claude not found on PATH — cannot dispatch sub-agents", file=sys.stderr)
-            print("  Install Claude Code: npm install -g @anthropic-ai/claude-code", file=sys.stderr)
+        from core.llm.cc_agent import GUEST_AGENT
+        from core.sandbox import check_agent_vm_available
+        if not check_agent_vm_available():
+            print("\n  ✗ Agent VM unavailable — see docs/agent-vm.md", file=sys.stderr)
             return None
 
         def dispatch_fn(prompt, schema, system_prompt, temperature, model):
@@ -1193,7 +1192,7 @@ def orchestrate(
             # regressing the documented trust separation — operator
             # instructions and finding-derived content arrived on the
             # SAME channel from the model's perspective.
-            return invoke_cc_simple(prompt, schema, repo_path, claude_bin,
+            return invoke_cc_simple(prompt, schema, repo_path, GUEST_AGENT,
                                     out_dir, system_prompt=system_prompt)
 
         dispatch_mode = "cc_dispatch"
@@ -1394,16 +1393,16 @@ def orchestrate(
     if (dispatch_mode == "external_llm"
             and analysis_results
             and all("error" in r for r in analysis_results)):
-        from core.llm.cc_adapter import resolve_claude_cli
-        claude_bin = resolve_claude_cli()
-        if claude_bin:
+        from core.llm.cc_agent import GUEST_AGENT
+        from core.sandbox import check_agent_vm_available
+        if not block_cc_dispatch and check_agent_vm_available():
             print("\n  ⚠️  All external LLM calls failed — falling back to Claude Code", file=sys.stderr)
             dispatch_mode = "cc_fallback"
 
             def dispatch_fn(prompt, schema, system_prompt, temperature, model):
                 # Same dedicated system-prompt channel as the primary
                 # CC dispatch path above — never fold into user content.
-                return invoke_cc_simple(prompt, schema, repo_path, claude_bin,
+                return invoke_cc_simple(prompt, schema, repo_path, GUEST_AGENT,
                                         out_dir, system_prompt=system_prompt)
 
             # Carry the per-model intersected profile into the

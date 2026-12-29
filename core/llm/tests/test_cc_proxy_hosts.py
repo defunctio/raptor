@@ -733,23 +733,27 @@ class TestNetworkProbeCacheInvalidation:
 
 
 class TestBuildDetectorMigration:
-    """build_detector.py:1080 (the codeql build-detect Claude
-    invocation) MUST route through proxy_hosts_for_cc_dispatch.
-    If a contributor reverts to a hardcoded host list, this test
-    catches it."""
+    """Host calibration can neither launch a local CLI nor widen a VM lane."""
 
-    def test_build_detector_imports_proxy_hosts_for_cc_dispatch(self):
+    def test_guest_skips_calibration(self, isolated_env, no_override_config, monkeypatch):
+        def forbidden(*args):
+            pytest.fail("VM policy queried a host binary")
+
+        monkeypatch.setattr(mod, "_calibrated_proxy_hosts", forbidden)
+        assert _hostname_in(proxy_hosts_for_cc_dispatch(guest=True), "api.anthropic.com")
+        monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+        monkeypatch.setenv("AWS_REGION", "us-east-1")
+        assert _hostname_in(proxy_hosts_for_cc_dispatch(guest=True),
+                            "bedrock-runtime.us-east-1.amazonaws.com")
+
+    def test_build_detector_uses_shared_vm_policy(self):
         import inspect
 
-        from core.build import build_detector
-        src = inspect.getsource(build_detector)
-        assert "proxy_hosts_for_cc_dispatch" in src, (
-            "core/build/build_detector.py must route the "
-            "claude-build-detect proxy_hosts through "
-            "core.llm.cc_proxy_hosts so calibrate-aware policy "
-            "applies (Bedrock/Vertex/Foundry support, override "
-            "config, etc.)"
-        )
+        from core.build.build_detector import BuildDetector
+        from core.llm.cc_agent import run_cc_agent
+
+        assert "run_cc_agent(" in inspect.getsource(BuildDetector._cc_suggest_flags)
+        assert "proxy_hosts_for_cc_dispatch(credential_mode=mode, guest=True)" in inspect.getsource(run_cc_agent)
 
     def test_build_detector_no_longer_hardcodes_anthropic_host(self):
         import inspect

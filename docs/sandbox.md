@@ -2,6 +2,11 @@
 
 [Documentation index](README.md)
 
+RAPTOR runs tool-enabled Claude Code delegations in [disposable Linux
+VMs](agent-vm.md). The profiles and platform-specific process controls
+below apply to other tools. Disabling host sandboxing leaves the VM
+requirement in effect.
+
 RAPTOR's default untrusted-execution entry points sandbox target code,
 LLM-generated PoCs, and repository-derived tool inputs. On Linux they compose
 namespaces, Landlock, seccomp-bpf, and resource limits. The required containment
@@ -714,8 +719,9 @@ operations onto outside host files; a symlinked intake root is refused.
 
 An in-process HTTPS-CONNECT proxy lets a sandboxed tool reach a
 specific set of hostnames while everything else stays blocked — used
-when a tool needs one or two API endpoints (a Claude sub-agent,
-a CodeQL pack download) but should not get open network.
+for tools such as CodeQL pack downloads. Agent VMs in `env` mode reach
+a separate enforced proxy listener over virtio. The process-specific
+fallback tiers below do not apply to VMs.
 
 - The child's `HTTPS_PROXY`/`http_proxy` point at a loopback port; the
   proxy rejects any `CONNECT` to a hostname not on the allowlist.

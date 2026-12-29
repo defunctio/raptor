@@ -8,8 +8,6 @@ from packages.llm_analysis import cc_dispatch
 def test_nonzero_cc_exit_preserves_usage_without_accepting_payload(
     tmp_path, monkeypatch, cc_spawn_machinery_enabled,
 ):
-    import core.sandbox as sandbox
-    from core.llm import cc_proxy_hosts
 
     outputs = iter((json.dumps({
         "total_cost_usd": 0.25,
@@ -23,10 +21,7 @@ def test_nonzero_cc_exit_preserves_usage_without_accepting_payload(
     def run(cmd, **kwargs):
         return SimpleNamespace(returncode=1, stdout=next(outputs), stderr="owned failure")
 
-    monkeypatch.setattr(sandbox, "run_untrusted_networked", run)
-    monkeypatch.setattr(cc_dispatch, "cc_subprocess_env", lambda **kwargs: {})
-    monkeypatch.setattr(cc_proxy_hosts, "readable_paths_for_cc_dispatch", lambda *args: [])
-    monkeypatch.setattr(cc_proxy_hosts, "proxy_hosts_for_cc_dispatch", lambda *args: [])
+    monkeypatch.setattr(cc_dispatch, "run_cc_agent", run)
     repo = tmp_path / "repo"
     repo.mkdir()
     out = tmp_path / "out"

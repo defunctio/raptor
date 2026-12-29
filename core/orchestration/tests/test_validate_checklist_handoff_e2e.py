@@ -149,18 +149,14 @@ def test_agentic_launcher_writes_pointer_into_validate_dir(tmp_path):
         rc_mock.returncode = 0
         return rc_mock
 
-    # Mock just enough to bypass the LLM dispatch; the rest of
-    # the flow stays real. Patch ``resolve_claude_cli`` so claude
-    # appears to exist.
+    # Stub only VM admission, approval and execution.
     from core.orchestration import agentic_passes
-    with patch("core.orchestration.skill_dispatch.run_untrusted_networked",
+    with patch("core.sandbox.run_agent_vm",
                side_effect=_capture_dispatch), \
-         patch("core.llm.cc_adapter.resolve_claude_cli",
-               return_value="/usr/bin/fake-claude"), \
          patch("core.security.rule_of_two."
                "require_human_or_sandbox_for_agentic_pass"), \
-         patch("core.llm.cc_probe.probe_cc_session_model",
-               return_value="fake-model"):
+         patch("core.sandbox.check_agent_vm_available",
+               return_value=True):
         result = agentic_passes.run_validate_postpass(
             target=target,
             agentic_out_dir=agentic_out,

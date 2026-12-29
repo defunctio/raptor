@@ -250,3 +250,16 @@ def test_protocol_rejects_backlog_and_expired_deadline(monkeypatch):
     with a, b:
         with pytest.raises(wire.ProtocolError, match="backlog"):
             wire._Link(a.fileno(), Mock()).send(b"large")
+
+
+def test_original_journal_guard_precedes_vm_setup(monkeypatch, tmp_path):
+    from core.security import _journal_execution_policy as policy
+
+    def refuse():
+        raise policy.OriginalJournalExecutionUnsupported("protected journal")
+
+    monkeypatch.setattr(policy, "refuse_unsupported_original_journal_execution", refuse)
+    monkeypatch.setattr(runner, "_runtime", Mock(side_effect=AssertionError))
+    with pytest.raises(policy.OriginalJournalExecutionUnsupported):
+        runner.run_agent_vm([wire.AGENT], target=tmp_path, prompt="", timeout=1,
+                            env={}, proxy_hosts=[], caller_label="test")

@@ -46,7 +46,7 @@
     ".github/scripts/run_sandbox_wrapper_tests.py": "9ae051589d1b58164dbbc07078c5a25459db6ca3ab8de01610a027a7d7de765a",
     ".github/scripts/runtime_universe.py": "32e40a045708a19a6c797454398c674e3a7baf7a7ffb1c0088b0a04010d544f8",
     ".github/scripts/sandbox_wrapper_scope.py": "d07358dde0c87843a3866fff4dc45f1a0f705a563ab12ffd35e3e2bcac06f883",
-    ".github/scripts/sandbox_wrapper_tests.py": "62b6476d35234a8a8e117c3e07383bd35743d13e4a0d99433ebf55b4a5693ea9",
+    ".github/scripts/sandbox_wrapper_tests.py": "52c22588387523ce87a1f4e77cd5e88a56174e17c4843e57451024e5dda7f0c0",
     ".github/scripts/test_impact.py": "6a00ce0bb772295603de201c9dbcc636e6f9f8832c1b6f5b771d77ed879ad3f5",
     ".github/scripts/test_scope.py": "3723829e74123e78aaecde8375f62b577c47c62e54530ac26b09f81bed524f86",
     ".github/scripts/tests/test_check_launch_contracts.py": "b2cb5dce7e916cdc7c1250a45c37a31185e70ee276f6ade49cc69453033020a6",
@@ -274,7 +274,7 @@
     "core/binary/tests/test_radare2_policy.py": "1dc90d437abf3e727240de0cd803b774c947bef4d97211207d20a833b86516a4",
     "core/binary/tests/test_radare2_policy_native.py": "363a80451256091d9752d527a6b3f2cc41d2dfe8afd092f4c1aa2f0594d39b64",
     "core/build/tests/test_build_script_timeout.py": "642f84e59dfe04e99619fe6f4292411427f0786e3146013a8417136f6c1c1452",
-    "core/build/tests/test_synthesised_javac_hardening.py": "31ee761086093f561a5b9cc89dbd30cbaf4a8310a12393e2560ec78817a4ef5f",
+    "core/build/tests/test_synthesised_javac_hardening.py": "ed1f4f4da46e443a96caaa9514640c9d48037f54e03dbaceb617da875f5fb657",
     "core/build/tests/test_tool_probe_beside_config.py": "da4fe28416801be921f438e8336e6254550f066bd0b95b08443e1e307302bc4e",
     "core/build/tests/test_validate_probe_cwd.py": "5c53483e0d82410bc7892624d5e7e3d26d00362a2da2554128cdab0100b1cc40",
     "core/concepts/tests/_study_cli.py": "a123febd0398fb11845db18a35e03df2237efbf7a0718d92e8134c50f5ff9710",
@@ -428,7 +428,7 @@
     "core/orchestration/tests/test_libexec_enrich_context_map.py": "116b297a9a7524a1005c048f5e42cfec4e8b4d30fcfef5ab6738a51c639c6ca1",
     "core/orchestration/tests/test_prepared_expansion_consumer.py": "869574c1dbcf27814fd87f73ad5d10ac29b5099c414fde9bcc8305d9ac09ab5d",
     "core/orchestration/tests/test_raptor_normalize_context_map.py": "0a8c8fc867b42decd097b9b207ffc5ffdd94734a94369acfea8d6fd6a32d42dc",
-    "core/orchestration/tests/test_skill_dispatch.py": "5850fb71345bf7947fc85e4f5c51b583ad9e6e1c2abc05eb740658019510e6b0",
+    "core/orchestration/tests/test_skill_dispatch.py": "deafb9881c5fd6751f8021d7992e67ac87cfb4c52129035f42ff05812f194009",
     "core/orchestration/tests/test_understand_bridge.py": "a0ac3583e566c4da1e18beb8f097d32b09a11a5a29c5d6b91e763d95ee2bf8d0",
     "core/orchestration/tests/test_validate_joern.py": "169d30109b083b5a96e0ea965cff7009c17e9bd5d65132f99e0cb82c61e3f243",
     "core/project/tests/conftest.py": "bca1b7e57826084681ad7d0c06dd4e5572eb57cb31c81d12cd610d7d66a970a7",
@@ -525,6 +525,7 @@
     "core/sandbox/tests/direct_storage.py": "37b1fd16cd4f5e0b763661e7af285ee30d455123d0979b8bedfd967a3b07cbd5",
     "core/sandbox/tests/pipe_host.py": "b11e01696e4167a02dfe78f1b036da61af62f9614f3e71f8d3f07c2c5aff74fe",
     "core/sandbox/tests/socket_server.py": "ea1f08384fd16cb00f2a05002b4e5a0899ed867359cf10470ee7df20875130d6",
+    "core/sandbox/tests/test_agent_vm_native.py": "215bee56911cdcb081169f7d33aacc4df81c20d0aa5c8d9ce05298b35f55c842",
     "core/sandbox/tests/test_audit_failclosed.py": "da7607dc982a91af3e5d886e116f2bb9383d88342a3d6c2c653e13856f73218e",
     "core/sandbox/tests/test_audit_propagation.py": "15d5f153af9977947299b2dc82d1c28b3e9cba94fe3750be687aa9c37f35eeb8",
     "core/sandbox/tests/test_bare_run_attribution.py": "08692ac249c3e3e459093f4cf77251fabb10b4256b002c9562c809583b7d1b2e",
@@ -840,7 +841,7 @@
     "core/testing/tests/test_gitrepo_git_absence.py": "8779e6990ced9c775be9b5d23369d94023e17a9cdff25bff0d6ee8d75a8ccd57",
     "core/testing/tests/test_harden_guard_fixture_scope.py": "8a0308609fc2f715793401ca8cabf8a9e02d8cdf8d33fc677505bed9413d17bf",
     "core/testing/tests/test_high_fd_fixture_cleanup.py": "e62c1ac0e968f91e944d50894185289eb25406a3b709fecdc1fffa6411f523e1",
-    "core/testing/tests/test_host_interface_fixture_scope.py": "6d05450ef62f1ba9bf4ae16934fd6f9b6f382cd48c54bb9981617e8fddb95e12",
+    "core/testing/tests/test_host_interface_fixture_scope.py": "5e3af16aef337cf329a9441cf1f47afa4f3b0742812db47edf06b5b22fc61afe",
     "core/testing/tests/test_infile_registry_ownership.py": "fa4bfc140032fb98596099f40b2f999bebda74a637e90d933261e544d5446aae",
     "core/testing/tests/test_interrupt_finalize_recorder_scope.py": "aa1e0723f110fbd52c365d1e817715b2e60276ee6c212faaa1d66ec7d11bc602",
     "core/testing/tests/test_jail_fixture_ownership.py": "1b961ddfc2ce7af4c3e5e7ea3a4503320bc94d5a0f86e070a0b71a5d9c05787f",
@@ -18714,7 +18715,7 @@
     {
       "path": "core/orchestration/tests/test_skill_dispatch.py",
       "scope": "RealChildStreamCaptureTests._real_child_sandbox._sandbox",
-      "signature": "8ac446d403ddc6904eb88b9e750eb640f1f69001406b0b51da623c4abe6ae207",
+      "signature": "48e513b472ac115372e5342d83847e5e8140804f31bd0c119a7fdbba857ead43",
       "count": 1,
       "contract": "non-cli-probe",
       "purpose": "Use a real child process to check how the dispatcher captures standard output and error under the test's temporary launch settings."
@@ -24070,6 +24071,14 @@
       "count": 1,
       "contract": "non-cli-probe",
       "purpose": "Start a Python child to feed the audit log reader a sample byte stream using the working directory and error stream selected by the test."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_native.py",
+      "scope": "test_timeout_reaps_machine.record",
+      "signature": "b0011a2e057167e768955e1565726ef791a5797c083b4f0001da0ee1339540a4",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Record the QEMU process for the offline probe image and verify that the launcher reaps it on timeout."
     },
     {
       "path": "core/sandbox/tests/test_audit_failclosed.py",

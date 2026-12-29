@@ -1,60 +1,44 @@
-"""Flag-inference discovery fakes leave unrelated tool lookup untouched."""
+"""The build adviser's VM fakes must stay private to its function view."""
+
 from contextlib import contextmanager, nullcontext
-import shutil
 
 import pytest
 
+from core import sandbox
 from core.build.tests import test_synthesised_javac_hardening as native
+from core.llm import cc_agent
 
 
-@pytest.mark.parametrize('failure', [None, RuntimeError, KeyboardInterrupt],
-                         ids=['normal', 'error', 'interrupt'])
+@pytest.mark.parametrize("failure", [None, RuntimeError, KeyboardInterrupt],
+                         ids=["normal", "error", "interrupt"])
 def test_actual_flag_fixture_restores_discovery(tmp_path, failure):
-    which = shutil.which
     method = native.BuildDetector._cc_suggest_flags
-    runner = native.build_detector._sandbox_run
+    runner = cc_agent.run_cc_agent
+    available = sandbox.check_agent_vm_available
     helper = native.scoped_function_imports
-    entered, dispatched = [], []
+    entered = []
 
     @contextmanager
     def checked(consumer, functions, imports):
         assert consumer is not native.build_detector
-        assert functions == ('_owned_cc_suggest_flags',)
-        assert imports == {'shutil': shutil}
-        selected = consumer._owned_cc_suggest_flags
-        assert selected.__code__ is method.__code__
-        assert consumer._sandbox_run is not runner
-        sandbox = consumer._sandbox_run
+        assert functions == ("_owned_cc_suggest_flags",)
+        assert imports == {"core.llm.cc_agent": cc_agent, "core.sandbox": sandbox}
+        assert consumer._owned_cc_suggest_flags.__code__ is method.__code__
+        with helper(consumer, functions, imports) as private:
+            assert getattr(private, "core.llm.cc_agent") is not cc_agent
+            assert getattr(private, "core.sandbox") is not sandbox
+            entered.append(private)
+            yield private
+            if failure:
+                raise failure("owned body failure")
 
-        def observed(*args, **kwargs):
-            dispatched.append((args, kwargs))
-            return sandbox(*args, **kwargs)
-
-        consumer._sandbox_run = observed
-        try:
-            with helper(consumer, functions, imports) as private:
-                entered.append(private)
-                assert shutil.which is which
-                yield private
-                assert native.BuildDetector._cc_suggest_flags is method
-                assert shutil.which is which
-                if failure:
-                    raise failure('owned body failure')
-        finally:
-            assert native.BuildDetector._cc_suggest_flags is method
-
-    expected = pytest.raises(failure, match='owned body failure') if failure else nullcontext()
+    expected = pytest.raises(failure, match="owned body failure") if failure else nullcontext()
     with pytest.MonkeyPatch.context() as owner:
-        owner.setattr(native, 'scoped_function_imports', checked)
-        with expected:
-            with pytest.MonkeyPatch.context() as body:
-                native.test_cc_suggest_flags_passes_read_confinement(tmp_path, body)
-        assert len(entered) == len(dispatched) == 1
-        args, kwargs = dispatched[0]
-        assert args[0][0] == '/usr/bin/claude'
-        assert kwargs['restrict_reads'] is True
-        assert kwargs['readable_paths'] == ['/opt/cc-floor']
-        assert native.BuildDetector._cc_suggest_flags is method
-        assert native.build_detector._sandbox_run is runner
-        assert shutil.which is which
+        owner.setattr(native, "scoped_function_imports", checked)
+        with expected, pytest.MonkeyPatch.context() as body:
+            native.test_cc_suggest_flags_passes_read_confinement(tmp_path, body)
+    assert len(entered) == 1
+    assert native.BuildDetector._cc_suggest_flags is method
+    assert cc_agent.run_cc_agent is runner
+    assert sandbox.check_agent_vm_available is available
     assert native.scoped_function_imports is helper
