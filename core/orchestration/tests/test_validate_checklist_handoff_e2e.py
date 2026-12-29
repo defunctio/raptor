@@ -198,6 +198,69 @@ def test_agentic_launcher_writes_pointer_into_validate_dir(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("origin", ["agentic", "audit"])
+@pytest.mark.parametrize("sharded", [False, True])
+def test_project_pointer_reuses_materialized_vm_slot(tmp_path, monkeypatch, origin, sharded):
+    import time
+
+    from core import inventory
+    from core.audit import validate
+    from core.orchestration import agentic_passes
+    from core.orchestration.skill_dispatch import SkillDispatchResult
+    from core.run import pin
+    from core.sandbox.agent_vm import transfer
+    from core.source.streams import owned_fd
+    from packages.exploitability_validation.orchestrator import (
+        PipelineConfig,
+        ValidationOrchestrator,
+    )
+
+    target, parent, child = (tmp_path / name for name in ("source", "previous", "validate"))
+    for directory in (target, parent, child):
+        directory.mkdir()
+    doc = {"target_path": str(target), "files": [{"path": "sample.txt"}]}
+    with monkeypatch.context() as settings:
+        if sharded:
+            settings.setattr(inventory, "_MAX_CHECKLIST_BYTES", 1)
+        inventory.save_checklist(tmp_path, doc)
+    slot = parent / "checklist.json"
+    slot.symlink_to("../checklist.json")
+    monkeypatch.setattr(pin, "pin_project_dir", lambda run: tmp_path)
+    selection = parent / "selection.json"
+    selection.write_text('{"findings":[]}')
+
+    def stage(**kwargs):
+        assert kwargs["context_dirs"] == (parent,)
+        kwargs["stage"](child)
+        return SkillDispatchResult(ran=False, skipped_reason="staged", run_dir=child)
+
+    if origin == "agentic":
+        monkeypatch.setattr(agentic_passes, "run_skill_dispatch", stage)
+        agentic_passes._run_validate_postpass_unsafe(target, parent, selection, False, None)
+    else:
+        monkeypatch.setattr(validate, "run_skill_dispatch", stage)
+        validate._dispatch_validate_unsafe(
+            target_path=target, audit_out_dir=parent, findings_path=selection, findings_count=1,
+        )
+    pointer = json.loads((child / "parent-checklist-pointer.json").read_text())
+    assert Path(pointer["checklist_path"]) == slot
+    assert Path(pointer["expected_root_dir"]) == parent
+
+    # Reproduce the guest layout in this disposable fixture. No project
+    # link survives the transfer, and the real reader enforces containment.
+    with owned_fd(transfer.open_root(parent)) as fd:
+        captured = transfer.prepare_checklists(
+            {parent: fd}, target, frozenset(), time.monotonic() + 10,
+        ).slots[parent]
+    assert captured is not None
+    slot.unlink()
+    slot.write_bytes(captured[1])
+    reader = ValidationOrchestrator(PipelineConfig(
+        target_path=str(target), workdir=str(child), vuln_type="test",
+    ))
+    assert reader._try_reuse_parent_checklist() == doc
+
+
 def test_e2e_pointer_drives_full_reuse_and_demotion(tmp_path):
     """End-to-end: pointer written by the launcher's logic
     drives /validate's Stage 0 to reuse, Stage B's demotion to

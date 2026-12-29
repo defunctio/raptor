@@ -378,16 +378,15 @@ def _run_validate_postpass_unsafe(
         # (stale source drift).
         from core.inventory import checklist_exists
         agentic_checklist = agentic_out_dir / "checklist.json"
-        # Either on-disk form qualifies: the pointer names the SLOT
-        # path, and the /validate reader resolves single-file vs
-        # sharded itself.
+        # The run directory is already resolved. Keep its final component
+        # lexical since the VM stages a project link at the run-local slot.
         if checklist_exists(agentic_out_dir):
             save_json(
                 validate_dir / "parent-checklist-pointer.json",
                 {
-                    "checklist_path": str(agentic_checklist.resolve()),
+                    "checklist_path": str(agentic_checklist),
                     "expected_target_path": str(target),
-                    "expected_root_dir": str(agentic_out_dir.resolve()),
+                    "expected_root_dir": str(agentic_out_dir),
                 },
             )
 

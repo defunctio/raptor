@@ -415,13 +415,13 @@ def _dispatch_validate_unsafe(
 
         from core.inventory import checklist_exists
         audit_checklist = audit_out_dir / "checklist.json"
-        # Either on-disk form qualifies (the pointer names the SLOT
-        # path; the /validate reader resolves the form itself).
+        # Name the staged run-local slot. Resolving the final component
+        # here would point outside the guest's grant for a project link.
         if checklist_exists(audit_out_dir):
             save_json(
                 validate_dir / "parent-checklist-pointer.json",
                 {
-                    "checklist_path": str(audit_checklist.resolve()),
+                    "checklist_path": str(audit_checklist),
                     "expected_target_path": str(target_path),
                     "expected_root_dir": str(audit_out_dir),
                 },
