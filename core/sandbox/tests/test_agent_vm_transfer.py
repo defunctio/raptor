@@ -56,6 +56,19 @@ def test_no_symlink_ancestors_or_broad_grants(tmp_path):
             transfer.open_root(path)
 
 
+def test_parent_policy_can_be_staged_but_never_published_by_guest(tmp_path):
+    for name in transfer._HOST_FILES:
+        (tmp_path / name).write_text(name)
+        for proposed in (name, f"{name}/data.md"):
+            with pytest.raises(wire.ProtocolError):
+                transfer.Result(allow_reports=True).receive(b"F", proposed.encode())
+    staged = {data.decode() for tag, data in snapshot(tmp_path) if tag == b"B"}
+    assert staged == {
+        "pipeline-config-overrides.json", "parent-checklist-pointer.json",
+        "selected-findings.json", "validate-postpass.json",
+    }
+
+
 @pytest.mark.parametrize("limit", ["MAX_INPUT", "MAX_ENTRIES"])
 def test_snapshot_caps_aggregate_input(tmp_path, monkeypatch, limit):
     (tmp_path / "a").write_bytes(b"a")

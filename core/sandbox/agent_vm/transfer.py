@@ -25,8 +25,15 @@ _SKIP = frozenset({
 _RESERVED = frozenset({
     "proxy-events.jsonl", "proxy-events.count.json", "cc-proxy-spend.json",
     "credential-posture.json", "sandbox-summary.json", "sandbox-events.jsonl",
+    "sandbox-audit-degraded.json", "egress-summary.json", "sandbox-activity.txt",
     "events.jsonl", "dispatch-child-tail.log", "agent-vm.jsonl",
 })
+# A skill may consume these handoffs when staged by the parent. It cannot
+# manufacture one on the host if the operator did not supply it.
+_HOST_FILES = _RESERVED | {
+    "pipeline-config-overrides.json", "parent-checklist-pointer.json",
+    "selected-findings.json", "validate-postpass.json",
+}
 
 
 def open_root(path: Path) -> int:
@@ -112,7 +119,7 @@ def _report_path(raw: bytes) -> Path:
     if (not 0 < len(raw) <= 1024 or len(parts) > 16 or "\\" in text
             or any(not p or p.startswith(".") or len(p.encode()) > 255 for p in parts)
             or not text.isprintable() or path.suffix not in wire.REPORT_SUFFIXES
-            or parts[0].casefold() in _RESERVED):
+            or parts[0].casefold() in _HOST_FILES):
         raise wire.ProtocolError("refused unsafe VM report path")
     return path
 

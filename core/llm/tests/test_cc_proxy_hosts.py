@@ -746,14 +746,32 @@ class TestBuildDetectorMigration:
         assert _hostname_in(proxy_hosts_for_cc_dispatch(guest=True),
                             "bedrock-runtime.us-east-1.amazonaws.com")
 
-    def test_build_detector_uses_shared_vm_policy(self):
-        import inspect
+    def test_build_detector_uses_shared_vm_policy(
+        self, isolated_env, no_override_config, tmp_path, monkeypatch, cc_spawn_machinery_enabled,
+    ):
+        from unittest.mock import Mock
 
         from core.build.build_detector import BuildDetector
-        from core.llm.cc_agent import run_cc_agent
+        from core.llm.cc_agent import GUEST_AGENT
 
-        assert "run_cc_agent(" in inspect.getsource(BuildDetector._cc_suggest_flags)
-        assert "proxy_hosts_for_cc_dispatch(credential_mode=mode, guest=True)" in inspect.getsource(run_cc_agent)
+        monkeypatch.delenv("RAPTOR_NO_CLAUDE", raising=False)
+        monkeypatch.setenv("RAPTOR_CC_CREDENTIAL_MODE", "env")
+        monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+        monkeypatch.setenv("AWS_REGION", "us-west-2")
+        monkeypatch.setattr("core.sandbox.check_agent_vm_available", lambda: True)
+        monkeypatch.setattr("core.llm.cc_adapter.cc_subprocess_env", lambda **kwargs: {})
+        monkeypatch.setattr(mod, "_calibrated_proxy_hosts", lambda *a: pytest.fail("host calibration"))
+        launch = Mock(return_value=Mock(returncode=0, stdout=""))
+        monkeypatch.setattr("core.sandbox.run_agent_vm", launch)
+        BuildDetector(tmp_path)._cc_suggest_flags([{"file": "a.c", "error": "fixture"}], "cpp")
+
+        launch.assert_called_once()
+        cmd, = launch.call_args.args
+        policy = launch.call_args.kwargs
+        assert cmd[0] == GUEST_AGENT
+        assert cmd[cmd.index("--tools") + 1] == "Read,Grep,Glob"
+        assert policy["output"] is None and policy["dispatcher"] is None
+        assert _hostname_in(policy["proxy_hosts"], "bedrock-runtime.us-west-2.amazonaws.com")
 
     def test_build_detector_no_longer_hardcodes_anthropic_host(self):
         import inspect

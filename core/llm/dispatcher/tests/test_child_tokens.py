@@ -1116,6 +1116,54 @@ class TestPlanes:
                 resp = _messages_post(client, minted["token"])
             assert resp.status_code == 401
 
+    @pytest.mark.upstream_forward
+    def test_vm_job_settles_and_revokes_after_lost_result(
+        self, fake_creds, tmp_path, monkeypatch, cc_spawn_machinery_enabled,
+    ):
+        """Use a captive provider and replace only the VM with a local client."""
+        from core.llm import cc_agent
+        from core.llm.cc_adapter import CCDispatchConfig
+        from core.llm.dispatcher import client
+
+        with ExitStack() as cleanup:
+            upstream = _Upstream("json")
+            cleanup.callback(upstream.shutdown)
+            d = _make_dispatcher(fake_creds, tmp_path, upstream)
+            cleanup.callback(d.shutdown)
+            worker = _worker_token(d)
+            monkeypatch.setattr(client, "_get_or_read_token", lambda: worker)
+            monkeypatch.setenv("RAPTOR_LLM_SOCKET", str(d.socket_path))
+            for key in ("RAPTOR_CC_CREDENTIAL_MODE", "RAPTOR_NO_CLAUDE",
+                        "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+                        "CLAUDE_CODE_USE_FOUNDRY", *cc_agent._MODEL_VARS):
+                monkeypatch.delenv(key, raising=False)
+            monkeypatch.setenv("ANTHROPIC_MODEL", _PRICED_MODEL)
+            monkeypatch.setenv("ANTHROPIC_API_KEY", fake_creds._keys["anthropic"])
+
+            def guest(cmd, *, dispatcher, env, **kwargs):
+                assert cmd[0] == cc_agent.GUEST_AGENT
+                assert dispatcher == d.child_socket_path
+                assert "RAPTOR_LLM_SOCKET" not in env and "RAPTOR_LLM_TOKEN_FD" not in env
+                assert "ANTHROPIC_API_KEY" not in env and worker not in env.values()
+                transport = httpx.HTTPTransport(uds=str(dispatcher))
+                with httpx.Client(transport=transport, timeout=10) as connection:
+                    reply = _messages_post(connection, env["ANTHROPIC_AUTH_TOKEN"])
+                assert reply.status_code == 200
+                raise OSError("lost result after provider response")
+
+            monkeypatch.setattr("core.sandbox.run_agent_vm", guest)
+            with pytest.raises(OSError, match="lost result"):
+                cc_agent.run_cc_agent(
+                    CCDispatchConfig(claude_bin=cc_agent.GUEST_AGENT),
+                    target=tmp_path / "target", output=tmp_path, prompt="test",
+                    caller_label="test-delegation", recheck=lambda: False,
+                )
+            ledger = json.loads((tmp_path / "cc-proxy-spend.json").read_text())
+            record = d.child_spend(ledger["token_id"])
+            assert record["status"] == "revoked"
+            assert record["requests_made"] == 1
+            assert record["spent_usd"] == ledger["dispatcher_spent_usd"] > 0
+
     def test_mint_fails_fast_when_dispatcher_unreachable(self, tmp_path):
         dead_socket = tmp_path / "no-dispatcher.sock"
         t0 = time.monotonic()
