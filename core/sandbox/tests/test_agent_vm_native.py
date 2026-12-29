@@ -48,6 +48,7 @@ def guest(monkeypatch, tmp_path):
     target = tmp_path / "target"
     target.mkdir()
     (target / "source.txt").write_text("source 🦖")
+    os.utime(target / "source.txt", ns=(0, 1_600_000_000_123_456_789))
     outside = tmp_path / "host-only"
     outside.write_text("private")
     (target / "link").symlink_to(outside)
@@ -100,7 +101,8 @@ def test_guest_with_child_route(guest, tmp_path, short_sock_dir):
     assert proc.returncode == 0, proc.stderr
     assert proc.stderr == "probe stderr\n"
     assert json.loads(proc.stdout) == {
-        "uid": 1000, "groups": [], "interfaces": ["lo"], "home": "/home/agent",
+        "uid": 1000, "groups": [], "interfaces": ["lo"], "home": "/run/agent-home",
+        "mtime_ns": (tmp_path / "target/source.txt").stat().st_mtime_ns,
         "source": "source 🦖", "system": "system 🦖", "can_write": False,
         "private": [], "port": False, "cwd": str(output), "reply": "pong",
     }

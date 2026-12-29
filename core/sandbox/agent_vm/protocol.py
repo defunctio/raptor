@@ -15,7 +15,7 @@ import struct
 import time
 from collections.abc import Callable
 
-VERSION = b"raptor-agent-vm/1"
+VERSION = b"raptor-agent-vm/2"
 PROBE_VERSION = VERSION + b"/probe"
 AGENT = "/usr/local/bin/claude"
 RAPTOR = "/opt/raptor"
@@ -30,6 +30,9 @@ MAX_CONNECTIONS = 32
 MAX_PENDING = 4 * 1024 * 1024
 # tag, connection number (zero outside the relay), payload length
 HEADER = struct.Struct("!cII")
+# Snapshot file headers carry the source's modification time in Unix
+# nanoseconds. Copying a file must not refresh a time-limited handoff.
+MTIME = struct.Struct("!q")
 
 
 class ProtocolError(Exception):

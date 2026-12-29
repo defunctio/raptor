@@ -57,7 +57,7 @@ def snapshot(
                     raise wire.ProtocolError("VM input entry limit exceeded")
                 path = base / child.name
                 key = child.name.casefold()
-                if (key in _SKIP or key.startswith((".env", ".raptor-"))
+                if (key in _SKIP or key in _RESERVED or key.startswith((".env", ".raptor-"))
                         or path in exclude or path in roots):
                     continue
                 info = child.stat(follow_symlinks=False)
@@ -86,8 +86,15 @@ def snapshot(
                         data = src.read(info.st_size + 1)
                         if len(data) != info.st_size:
                             raise wire.ProtocolError("VM input size changed")
+                        after = os.fstat(src.fileno())
+                        if (after.st_nlink != 1 or after.st_size != info.st_size
+                                or after.st_mtime_ns != info.st_mtime_ns
+                                or after.st_ctime_ns != info.st_ctime_ns):
+                            raise wire.ProtocolError("VM input changed during copy")
+                    if not -(1 << 63) <= info.st_mtime_ns < 1 << 63:
+                        raise wire.ProtocolError("unsupported VM input timestamp")
                     remaining -= len(data)
-                    send(b"F", name)
+                    send(b"F", wire.MTIME.pack(info.st_mtime_ns) + name)
                     send(b"B", data)
 
     for root, fd in roots.items():
@@ -108,6 +115,10 @@ def _report_path(raw: bytes) -> Path:
             or parts[0].casefold() in _RESERVED):
         raise wire.ProtocolError("refused unsafe VM report path")
     return path
+
+
+def _name_key(path: Path) -> str:
+    return unicodedata.normalize("NFD", str(path)).casefold()
 
 
 class Result:
@@ -143,7 +154,7 @@ class Result:
             stream.extend(data)
         elif tag == b"F" and self.allow_reports:
             path = _report_path(data)
-            key = unicodedata.normalize("NFD", str(path)).casefold()
+            key = _name_key(path)
             if key in self._names or len(self._names) >= MAX_REPORTS:
                 raise wire.ProtocolError("duplicate or excessive VM reports")
             self._names.add(key)
@@ -165,7 +176,10 @@ class Result:
         if self.status != 0:
             return
         dirs = {d for p in self._reports for d in p.parents if d.parts}
-        if dirs.intersection(self._reports):
+        # Reject file/directory and directory/directory aliases before any
+        # writes, including on a case-insensitive or normalising host.
+        directory_keys = {_name_key(d) for d in dirs}
+        if len(directory_keys) != len(dirs) or directory_keys.intersection(self._names):
             raise wire.ProtocolError("conflicting VM report names")
         for top in {p.parts[0] for p in self._reports}:
             try:

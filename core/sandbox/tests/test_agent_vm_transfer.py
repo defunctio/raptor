@@ -28,7 +28,8 @@ def test_snapshot_copies_only_ordinary_input_files(tmp_path):
     root.mkdir()
     (root / "file").write_bytes(b"\x00data")
     for name in (".git", ".claude", ".aws", ".env.local", ".raptor-run.json",
-                 ".mcp.json", ".SSH", ".config", ".netrc", "other"):
+                 ".mcp.json", ".SSH", ".config", ".netrc", "other", "proxy-events.jsonl",
+                 "CC-PROXY-SPEND.JSON", "credential-posture.json"):
         (root / name).mkdir()
         (root / name / "excluded").write_text("private")
     outside = tmp_path / "private"
@@ -37,8 +38,11 @@ def test_snapshot_copies_only_ordinary_input_files(tmp_path):
     (root / "parent").symlink_to(tmp_path, target_is_directory=True)
     (root / "hard").hardlink_to(outside)
     os.mkfifo(root / "pipe")
+    os.utime(root / "file", ns=(0, 1_600_000_000_123_456_789))
+    mtime = (root / "file").stat().st_mtime_ns
     assert snapshot(root, root / "other") == [
-        (b"F", os.fsencode(root / "file")), (b"B", b"\x00data"), (b"F", b""),
+        (b"F", wire.MTIME.pack(mtime) + os.fsencode(root / "file")),
+        (b"B", b"\x00data"), (b"F", b""),
     ]
 
 
@@ -61,18 +65,20 @@ def test_snapshot_caps_aggregate_input(tmp_path, monkeypatch, limit):
         snapshot(tmp_path)
 
 
-def test_input_length_change_is_detected(tmp_path, monkeypatch):
+@pytest.mark.parametrize("change", ["new bytes here", "new"])
+def test_input_change_is_detected(tmp_path, monkeypatch, change):
     original = transfer.open_owned_fd
 
     @contextmanager
     def changed(fd, mode):
         with original(fd, mode) as stream:
-            (tmp_path / "source").write_text("new bytes here")
+            (tmp_path / "source").write_text(change)
             yield stream
 
     (tmp_path / "source").write_text("old")
+    os.utime(tmp_path / "source", (0, 0))
     monkeypatch.setattr(transfer, "open_owned_fd", changed)
-    with pytest.raises(wire.ProtocolError, match="size changed"):
+    with pytest.raises(wire.ProtocolError, match="changed"):
         snapshot(tmp_path)
 
 
@@ -131,6 +137,22 @@ def test_case_collisions_rejected(other):
     report(result, b"report.md")
     with pytest.raises(wire.ProtocolError, match="duplicate"):
         report(result, other.encode())
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    ("Report.md", "report.md/nested.json"),
+    ("Dir/one.txt", "dir/two.md"),
+    ("café/one.txt", "cafe\u0301/two.md"),
+    ("Dir/one.txt", "Dir/one.txt/nested.md"),
+])
+def test_directory_aliases_refused_before_publication(tmp_path, first, second):
+    result = transfer.Result(allow_reports=True)
+    for name in ("valid.md", first, second):
+        report(result, name.encode())
+    result.receive(b"R", bytes(4))
+    with owned_fd(transfer.open_root(tmp_path)) as fd, pytest.raises(wire.ProtocolError, match="conflicting"):
+        result.publish(fd)
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("name", ["link.txt", "sub/link.txt", "prior.txt"])

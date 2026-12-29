@@ -42,7 +42,7 @@ RUN cd /guest && mkdir -p etc/ssl/certs home dev proc sys run tmp agent_vm && \
     cp -a /bin /lib* /sbin /usr /opt . && \
     cp /etc/ssl/certs/ca-certificates.crt etc/ssl/certs/ && \
     cp /opt/raptor/core/sandbox/agent_vm/{__init__,protocol,guest}.py agent_vm/ && \
-    printf 'root:x:0:0:root:/root:/bin/sh\nagent:x:1000:1000:Agent:/home/agent:/bin/bash\n' > etc/passwd && \
+    printf 'root:x:0:0:root:/root:/bin/sh\nagent:x:1000:1000:Agent:/run/agent-home:/bin/bash\n' > etc/passwd && \
     printf 'root:x:0:\nagent:x:1000:\n' > etc/group && \
     printf '127.0.0.1 localhost\n::1 localhost\n' > etc/hosts && \
     chmod 755 init usr/local/bin/claude && chmod -R a+rX,go-w opt agent_vm && \

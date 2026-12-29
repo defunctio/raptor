@@ -18,7 +18,7 @@ from pathlib import Path
 from . import protocol as wire
 
 _UID = 1000
-_HOME = Path("/home/agent")
+_HOME = Path("/run/agent-home")
 _WORK = Path("/run/work")
 
 
@@ -63,15 +63,20 @@ def _stage(fd: int, job: dict) -> set[Path]:
     output = Path(job["output"]) if job["output"] else None
     staged = set()
     while True:
-        name = _expect(fd, b"F", 4096)
-        if not name:
+        header = _expect(fd, b"F", wire.MTIME.size + 4096)
+        if not header:
             break
-        path = Path(os.fsdecode(name))
+        if len(header) <= wire.MTIME.size:
+            raise wire.ProtocolError("incomplete snapshot header")
+        mtime, = wire.MTIME.unpack_from(header)
+        path = Path(os.fsdecode(header[wire.MTIME.size:]))
         if ".." in path.parts or not any(path.is_relative_to(r) for r in roots):
             raise wire.ProtocolError("invalid snapshot path")
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("xb") as file:
             file.write(_expect(fd, b"B", wire.MAX_FILE))
+            file.flush()
+            os.utime(file.fileno(), ns=(mtime, mtime))
         if output and path.is_relative_to(output):
             staged.add(path)
     if output:

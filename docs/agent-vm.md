@@ -81,9 +81,12 @@ all returned text and reports as untrusted.
 - The guest runs the CLI as UID 1000 with no supplementary groups and
   `no_new_privs`. Each job gets 2 virtual CPUs and 3 GiB of RAM. Budget
   memory for concurrent jobs. The call timeout includes startup and transfer.
-- A read-only snapshot preserves absolute paths for the target and declared
-  context directories. The host skips links, special files, other devices,
-  common credential and settings directories, VCS metadata and `.env*`.
+- A read-only snapshot preserves absolute paths and file modification times
+  for the target and declared context directories. Copying a checklist
+  does not reset its age. Prior runs need an explicit context grant.
+  The host skips links (including symlinked checklists), special files,
+  other devices, reserved host evidence, common credential and settings
+  directories, VCS metadata and `.env*`.
   This filter cannot identify secrets embedded in arbitrary source files.
   Keep private material outside all submitted trees. Paths colliding with
   guest system directories are refused. Empty directories may be absent.
@@ -95,8 +98,9 @@ all returned text and reports as untrusted.
   new report files from its run directory after a successful exit. Accepted
   suffixes are `.json`, `.jsonl`, `.md`, `.txt` and `.csv`. The host accepts
   at most 4,096 files and 64 MiB total with a 32 MiB per-file cap. It rejects
-  hidden or unsafe paths, writes into existing subdirectories, overwrites
-  and reserved evidence names. File modes are assigned by the host.
+  hidden or unsafe paths, writes into existing subdirectories, overwrites,
+  case or Unicode aliases and reserved evidence names. The host assigns
+  file modes.
   The parent owns the run lifecycle, proxy evidence and credential ledger.
 - Host syscall audit tools cannot trace the guest CLI. The host observes
   proxy events, exit status, captured streams and declared reports.

@@ -20,6 +20,7 @@ def main():
         "interfaces": [name for _, name in socket.if_nameindex()],
         "home": os.environ["HOME"],
         "source": (target / "source.txt").read_text(),
+        "mtime_ns": (target / "source.txt").stat().st_mtime_ns,
         "system": system.read_text(),
         "can_write": os.access(target / "source.txt", os.W_OK),
         "private": [p for p in request["private"] if os.path.exists(p)],
