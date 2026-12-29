@@ -42,6 +42,10 @@ def guest(monkeypatch, tmp_path):
         "virt" if arch == "aarch64" else "q35", accel,
     )
     monkeypatch.setattr(runner, "_runtime", lambda: vm)
+    # On a shared CPU a software-emulated kernel can take over a minute
+    # to unpack its initramfs. Only the synthetic probe gets extra time.
+    if accel == "tcg":
+        monkeypatch.setattr(runner, "_BOOT_TIMEOUT_S", 180.0)
     # Different handshakes prevent the probe from being used in production
     # and prevent this test from launching the real CLI.
     monkeypatch.setattr(wire, "VERSION", wire.PROBE_VERSION)
@@ -64,7 +68,7 @@ def guest(monkeypatch, tmp_path):
             [wire.AGENT, "--system-prompt-file", wire.PROMPT],
             prompt=json.dumps(request), system_prompt="system 🦖", env={},
             target=target, proxy_hosts=["allowed.invalid"],
-            caller_label="test-guest", timeout=kwargs.pop("timeout", 120), **kwargs,
+            caller_label="test-guest", timeout=kwargs.pop("timeout", 210), **kwargs,
         )
 
     yield run
@@ -79,7 +83,7 @@ def test_guest_with_child_route(guest, tmp_path, short_sock_dir):
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(str(path))
         server.listen()
-        server.settimeout(120)
+        server.settimeout(210)
 
         def reply():
             client, _ = server.accept()
@@ -132,6 +136,6 @@ def test_timeout_reaps_machine(guest, monkeypatch):
 
     patch_module_attribute(monkeypatch, runner, "subprocess", "Popen", record)
     with isolated_proxy_scope(), pytest.raises(subprocess.TimeoutExpired) as exc:
-        guest("", hang=True, timeout=75)
+        guest("", hang=True, timeout=runner._BOOT_TIMEOUT_S + 15)
     assert exc.value.stderr == b"probe stderr\n"
     assert len(launched) == 1 and launched[0].returncode is not None

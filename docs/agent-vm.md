@@ -87,6 +87,8 @@ all returned text and reports as untrusted.
 - The guest runs the CLI as UID 1000 with no supplementary groups and
   `no_new_privs`. Each job gets 2 virtual CPUs and 3 GiB of RAM. Budget
   memory for concurrent jobs. The call timeout includes startup and transfer.
+  Production waits at most 60 seconds for the guest handshake, subject to
+  the call's remaining time.
 - A read-only snapshot preserves absolute paths and file modification times
   for the target and declared context directories. Copying a checklist
   does not reset its age. Prior runs need an explicit context grant.
@@ -127,9 +129,9 @@ AGENT_VM_TEST_IMAGE="$HOME/.config/raptor/agent-vm-probe" \
 ```
 
 With no hardware acceleration, set `AGENT_VM_TEST_ACCEL=tcg` **for the
-test command only**. Software emulation is slower. The production launcher
-only selects KVM or HVF. The fast admission, transport and publication
-tests run without an installed image or hypervisor.
+test command only**. The probe allows up to three minutes for an emulated
+boot. The production launcher only selects KVM or HVF. The fast admission,
+transport and publication tests run without an installed image or hypervisor.
 
 ```sh
 uv run pytest core/sandbox/tests/test_agent_vm*.py

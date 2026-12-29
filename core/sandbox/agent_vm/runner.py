@@ -21,6 +21,7 @@ from . import protocol as wire
 from .transfer import Result, open_root, snapshot
 
 _SETUP = "See docs/agent-vm.md for guest installation and host requirements."
+_BOOT_TIMEOUT_S = 60.0
 
 
 def _runtime() -> AgentVM:
@@ -182,7 +183,13 @@ def run_agent_vm(
                     sock.settimeout(wire.remaining(deadline))
                     sock.sendall(wire.frame(tag, data))
 
-                _expect(sock, min(deadline, time.monotonic() + 60), wire.frame(b"V", wire.VERSION))
+                boot_deadline = time.monotonic() + _BOOT_TIMEOUT_S
+                try:
+                    _expect(sock, min(deadline, boot_deadline), wire.frame(b"V", wire.VERSION))
+                except TimeoutError as exc:
+                    if deadline <= boot_deadline:
+                        raise  # The overall job deadline was the limiting one.
+                    raise wire.ProtocolError("agent VM boot timed out before the handshake") from exc
                 send(b"J", job)
                 snapshot(roots, send, exclude={evidence} if evidence else set(), deadline=deadline)
                 _expect(sock, deadline, wire.frame(b"A"))

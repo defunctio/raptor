@@ -217,6 +217,19 @@ def test_wrong_handshake_gets_no_job(machine):
     assert machine.stopped and not machine.received
 
 
+def test_boot_timeout_never_sends_job_or_misreports_call_deadline(machine, monkeypatch):
+    monkeypatch.setattr(runner, "_BOOT_TIMEOUT_S", 0.05)
+    with pytest.raises(SandboxSetupError, match="boot timed out"):
+        machine.run(b"", timeout=120)
+    assert machine.stopped and not machine.received
+
+
+def test_short_job_deadline_also_bounds_boot(machine):
+    with pytest.raises(subprocess.TimeoutExpired):
+        machine.run(b"", timeout=0.05)
+    assert machine.stopped and not machine.received
+
+
 def test_recheck_prevents_launch_after_snapshot(machine):
     with pytest.raises(SandboxSetupError, match="target changed"):
         machine.run(_READY, recheck=lambda: True)
