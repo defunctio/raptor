@@ -513,6 +513,30 @@ def test_timeout_preserves_partial_capture_and_tears_down(machine, monkeypatch):
     assert machine.stopped and failure.value.stderr == b"partial"
 
 
+@pytest.mark.parametrize("phase", ["boot", "relay"])
+def test_batch_cancellation_interrupts_vm_and_preserves_other_batches(machine, monkeypatch, phase):
+    from core.sandbox.agent_vm.cancellation import ReviewBatch, current_batch
+
+    batch, other = ReviewBatch(), ReviewBatch()
+    module, name = (runner, "_expect") if phase == "boot" else (wire, "relay")
+    original = getattr(module, name)
+
+    def interrupt(*args, **kwargs):
+        assert current_batch() is batch
+        batch.cancel(KeyboardInterrupt())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, interrupt)
+    host, peer = socket.socketpair()
+    with host, peer, other.watch(host):
+        with pytest.raises(OSError, match="cancelled"):
+            batch.run(lambda: machine.run(b"" if phase == "boot" else _READY))
+        peer.sendall(b"ok")
+        assert host.recv(2) == b"ok"
+    assert machine.stopped and current_batch() is None
+    assert any(tag == b"G" for tag, _ in machine.received) is (phase == "relay")
+
+
 def test_only_child_socket_or_per_job_enforced_proxy(short_sock_dir, hermetic_invalid_dns):
     for path in (short_sock_dir / "llm.sock", short_sock_dir / "llm-child.sock"):
         path.touch()

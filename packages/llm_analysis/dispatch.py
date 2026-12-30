@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from typing import Any
 
 # Error classification moved to the shared consumer-side envelope
@@ -26,6 +27,7 @@ from core.llm.structured_call import (
     is_auth_error_text as _is_auth_error,
 )
 from core.run.finding_status import read_verdict
+from core.sandbox.agent_vm.cancellation import ReviewBatch
 from core.security.log_sanitisation import escape_nonprintable
 
 logger = logging.getLogger(__name__)
@@ -258,6 +260,37 @@ def _breaker_should_open(consec: int, completed: int) -> bool:
             or consec >= _BREAKER_PROVEN_THRESHOLD)
 
 
+@contextmanager
+def _review_pool(
+    workers: int, batch: ReviewBatch, futures: dict, accounted: set, cost_tracker: Any,
+):
+    """Stop the queue before executor exit can start further billable jobs."""
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        try:
+            yield executor
+            if batch.failure is not None:
+                raise batch.failure
+        except BaseException as exc:
+            batch.cancel(exc)
+            executor.shutdown(wait=True, cancel_futures=True)
+            # A terminal exception skips normal processing and the nonfatal
+            # circuit-breaker sweep. Preserve usage that reached us while
+            # exiting, including error envelopes and interrupted processing.
+            for future in futures:
+                if future in accounted or future.cancelled() or future.exception() is not None:
+                    continue
+                result = future.result()
+                cost = getattr(result, "cost", 0) or 0
+                tokens = getattr(result, "tokens", 0) or 0
+                thinking = getattr(result, "thinking_tokens", 0) or 0
+                if cost or tokens or thinking:
+                    cost_tracker.add_cost(
+                        getattr(result, "model", "") or "unknown", cost,
+                        tokens=tokens, thinking_tokens=thinking,
+                    )
+            raise
+
+
 def dispatch_task(
     task: DispatchTask,
     items: list,
@@ -428,9 +461,14 @@ def _dispatch_inner(
         lookup matches the recorded response."""
         return getattr(m, "model_name", None) or str(m)
 
-    with ThreadPoolExecutor(max_workers=max_parallel) as executor:
-        futures = {}
+    batch = ReviewBatch()
+    futures: dict[Future, tuple[Any, Any]] = {}
+    accounted: set[Future] = set()
+    with _review_pool(max_parallel, batch, futures, accounted, cost_tracker) as executor:
         for model, item in work:
+            if batch.failure is not None:
+                raise batch.failure
+
             def _do_one(m=model, it=item):
                 # Circuit-breaker enforcement. All (model, item)
                 # futures are pre-submitted before the drain loop
@@ -469,9 +507,10 @@ def _dispatch_inner(
                 defense_telemetry.record_preflight(hit=pf.has_injection_indicators)
                 schema = task.get_schema(it)
                 with _throttle.acquire_sync():
+                    batch.check()
                     return dispatch_fn(prompt, schema, system_prompt, task.temperature, m)
 
-            future = executor.submit(_do_one)
+            future = executor.submit(batch.run, _do_one)
             futures[future] = (model, item)
 
         # Which futures the drain loop below actually consumed — the
@@ -479,6 +518,8 @@ def _dispatch_inner(
         drained_futures: set[Future] = set()
 
         for future in as_completed(futures):
+            if batch.failure is not None:
+                raise batch.failure
             drained_futures.add(future)
             model, item = futures[future]
             item_id = task.get_item_id(item)
@@ -507,6 +548,7 @@ def _dispatch_inner(
                             _err_model or "unknown", _err_cost,
                             tokens=_err_tokens,
                         )
+                        accounted.add(future)
                         running_cost += _err_cost
                     raise _ErrorDictResult(
                         str(payload.get("error")), model_name=_err_model,
@@ -588,6 +630,7 @@ def _dispatch_inner(
                         model_name, item_cost, tokens=item_tokens,
                         thinking_tokens=item_thinking,
                     )
+                accounted.add(future)
 
                 # Progress line. `display` derives from the scanned
                 # (hostile) repo — file basenames, group criterion

@@ -442,6 +442,81 @@ class TestGroupAnalysisTask:
 
 
 class TestDispatchTaskIntegration:
+    @pytest.mark.parametrize("terminal", ["interrupt", "setup"])
+    def test_terminal_exit_stops_active_channel_cancels_queue_and_keeps_costs(
+        self, monkeypatch, terminal,
+    ):
+        import socket
+
+        from core.sandbox.agent_vm.cancellation import current_batch
+        from core.sandbox.errors import SandboxSetupError
+
+        entered = threading.Event()
+        closed = threading.Event()
+        slots = iter(range(5))
+        calls = []
+        tracker = CostTracker(0)
+        error = KeyboardInterrupt() if terminal == "interrupt" else SandboxSetupError("VM unavailable")
+
+        def review(*args):
+            slot = next(slots)
+            calls.append(slot)
+            if slot == 0:
+                batch = current_batch()
+                host, peer = socket.socketpair()
+                with host, peer, batch.watch(host):
+                    host.settimeout(5)
+                    entered.set()
+                    assert host.recv(1) == b""
+                    closed.set()
+                    return DispatchResult({"error": "interrupted"}, cost=0.25, tokens=11)
+            assert entered.wait(5)
+            raise error
+
+        if terminal == "interrupt":
+            def stop_collector(futures):
+                assert len(futures) == 5 and entered.wait(5)
+                raise error
+
+            monkeypatch.setattr("packages.llm_analysis.dispatch.as_completed", stop_collector)
+
+        with pytest.raises(type(error)) as caught:
+            dispatch_task(
+                task=AnalysisTask(), items=[_make_finding(f"f-{i}") for i in range(5)],
+                dispatch_fn=review, role_resolution={}, prior_results={}, cost_tracker=tracker,
+                max_parallel=1 if terminal == "interrupt" else 2,
+            )
+        assert caught.value is error
+        assert closed.is_set()
+        assert len(calls) == (1 if terminal == "interrupt" else 2)
+        assert tracker.total_cost == 0.25
+        assert tracker.get_summary()["total_tokens"] == 11
+        assert current_batch() is None
+
+    def test_collector_interruption_never_double_books_consumed_results(self, monkeypatch):
+        tracker = CostTracker(0)
+
+        def one_result(futures):
+            future = next(iter(futures))
+            future.result(timeout=5)
+            yield future
+            raise KeyboardInterrupt
+
+        calls = []
+
+        def review(*args):
+            calls.append(1)
+            return _make_dispatch_result()
+
+        monkeypatch.setattr("packages.llm_analysis.dispatch.as_completed", one_result)
+        with pytest.raises(KeyboardInterrupt):
+            dispatch_task(
+                task=AnalysisTask(), items=[_make_finding(f"f-{i}") for i in range(4)],
+                dispatch_fn=review, role_resolution={}, prior_results={}, cost_tracker=tracker,
+                max_parallel=1,
+            )
+        assert tracker.total_cost == pytest.approx(len(calls) * 0.10)
+
     def test_dispatch_with_mock_fn(self):
         """Full dispatch_task with a mock dispatch_fn."""
         findings = [_make_finding("f-001"), _make_finding("f-002")]

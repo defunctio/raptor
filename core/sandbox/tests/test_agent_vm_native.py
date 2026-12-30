@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -153,7 +154,10 @@ def test_guest_with_denied_connect(guest, hermetic_invalid_dns):
     assert any(e["result"] == "denied_host" for e in proc.sandbox_info["proxy_events"])
 
 
-def test_timeout_reaps_machine(guest, monkeypatch):
+@pytest.mark.parametrize("cancel", [False, True], ids=["deadline", "batch-interrupt"])
+def test_timeout_reaps_machine(guest, monkeypatch, cancel):
+    from core.sandbox.agent_vm.cancellation import ReviewBatch
+
     launched = []
     popen = subprocess.Popen
 
@@ -164,7 +168,35 @@ def test_timeout_reaps_machine(guest, monkeypatch):
         return proc
 
     patch_module_attribute(monkeypatch, runner, "subprocess", "Popen", record)
-    with isolated_proxy_scope(), pytest.raises(subprocess.TimeoutExpired) as exc:
-        guest("", hang=True, timeout=runner._BOOT_TIMEOUT_S + 15)
-    assert exc.value.stderr == b"probe stderr\n"
+    timeout = runner._BOOT_TIMEOUT_S + 15
+    if cancel:
+        # Interrupt from another thread only after the CLI is running and
+        # the host relay has read its first output. No boot-time guesses.
+        ready = threading.Event()
+        batch = ReviewBatch()
+        receive = runner.Result.receive
+
+        def observe(result, tag, data):
+            done = receive(result, tag, data)
+            if b"probe stderr\n" in result.stderr:
+                ready.set()
+            return done
+
+        def interrupt():
+            assert ready.wait(timeout)
+            batch.cancel(KeyboardInterrupt())
+
+        monkeypatch.setattr(runner.Result, "receive", observe)
+        with isolated_proxy_scope(), ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(interrupt)
+            try:
+                with pytest.raises(OSError, match="cancelled"):
+                    batch.run(lambda: guest("", hang=True, timeout=timeout))
+            finally:
+                ready.set()
+            job.result()
+    else:
+        with isolated_proxy_scope(), pytest.raises(subprocess.TimeoutExpired) as exc:
+            guest("", hang=True, timeout=timeout)
+        assert exc.value.stderr == b"probe stderr\n"
     assert len(launched) == 1 and launched[0].returncode is not None

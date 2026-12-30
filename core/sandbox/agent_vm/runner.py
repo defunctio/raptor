@@ -22,6 +22,7 @@ from core.security.mac_key import _guard_key_launch, existing_key_launch_exclusi
 from core.source.streams import owned_fd
 
 from . import protocol as wire
+from .cancellation import current_batch
 from .transfer import Result, check_identity, open_root, prepare_checklists, protected_objects, snapshot
 
 _SETUP = "See docs/agent-vm.md for guest installation and host requirements."
@@ -157,6 +158,9 @@ def run_agent_vm(
     refuse_unsupported_original_journal_execution()
     if not cmd or cmd[0] != wire.AGENT or not math.isfinite(timeout) or timeout <= 0:
         raise SandboxSetupError("Invalid agent VM command or timeout")
+    batch = current_batch()
+    if batch:
+        batch.check()
     vm = _runtime()
     deadline = time.monotonic() + timeout
     committed = False
@@ -225,7 +229,13 @@ def run_agent_vm(
                 if not projects.sources.isdisjoint(blocked):
                     raise wire.ProtocolError("VM inventory reaches a protected credential object")
                 wire.remaining(deadline)
-                with _route(proxy_hosts, dispatcher, caller_label, events) as peer, _boot(vm) as sock:
+                if batch:
+                    batch.check()
+                with (
+                    _route(proxy_hosts, dispatcher, caller_label, events) as peer,
+                    _boot(vm) as sock,
+                    batch.watch(sock) if batch else contextlib.nullcontext(),
+                ):
                     def send(tag: bytes, data: bytes) -> None:
                         sock.settimeout(wire.remaining(deadline))
                         sock.sendall(wire.frame(tag, data))
@@ -243,6 +253,8 @@ def run_agent_vm(
                     _expect(sock, deadline, wire.frame(b"A"))
                     if recheck and recheck():
                         raise wire.ProtocolError("target changed during VM input preparation")
+                    if batch:
+                        batch.check()
                     # From this point a lost connection may mean a *billed* job.
                     committed = True
                     send(b"G", b"")
@@ -262,6 +274,8 @@ def run_agent_vm(
         ) from exc
     except (OSError, ValueError, RuntimeError, wire.ProtocolError) as exc:
         # Do not interpolate hostile paths, guest bytes or credentials.
+        if batch and batch.failure is not None:
+            raise OSError("Agent VM cancelled with its review batch") from exc
         detail = str(exc) if isinstance(exc, wire.ProtocolError) else type(exc).__name__
         if committed:
             raise OSError(f"Agent VM execution or report transfer failed ({detail})") from exc
