@@ -9,6 +9,9 @@ or timeout. The supervisor runs outside the worker's process group and
 also checks its parent, so killing the worker or its group stops the VM.
 Interrupting a review batch cancels queued reviews, closes that batch's
 active VM channels and collects usage from started jobs before returning.
+This also applies while the caller waits for concurrent review stages.
+Run-level budget refusals stop sibling stages and prevent a fallback call.
+An ordinary failure in one stage lets the other stages finish.
 A missing image, unavailable accelerator or bad handshake prevents execution.
 There is no host-agent fallback.
 
@@ -47,7 +50,7 @@ relax the VM requirement.
 vm/agent/build /absolute/path/to/linux-claude "$HOME/.config/raptor/agent-vm"
 ```
 
-**Rebuild existing guest images for protocol v3.** The launcher rejects older
+**Rebuild existing guest images for protocol v4.** The launcher rejects older
 guests before sending job data, including credentials. Build into a fresh
 directory and set `RAPTOR_CC_VM_DIR` to its
 absolute path. Rebuild after updating the CLI, guest protocol, RAPTOR helpers
@@ -74,6 +77,8 @@ host-selected Unix socket. The VM's loopback listener is private to that job.
   charge the larger of the dispatcher booking and the CLI's reported cost,
   including on failures and timeouts. A `pending` or `unavailable` settlement
   in the skill ledger or reviewer result means the total is a lower bound.
+  The orchestration cost summary sets `cost_is_lower_bound` and counts
+  `incomplete_proxy_settlements` by status, even for a zero initial charge.
   A forcibly killed worker cannot perform settlement. Its VM is still stopped
   and the token expires automatically. An unavailable child route or failed
   mint blocks that job. Proxy mode supports the
@@ -116,7 +121,8 @@ all returned text and reports as untrusted.
   The host checks RAPTOR config and signing-key locations and protected
   file identities. It skips links, special files, other devices, reserved
   host evidence, common credential and settings directories, VCS metadata
-  and `.env*`.
+  and `.env*`. Even when a prior run is explicitly granted, its `.audit`
+  directory, legacy sandbox logs and triage reports remain on the host.
   This filter cannot identify secrets embedded in arbitrary source files.
   Keep private material outside all submitted trees. Paths colliding with
   guest system directories are refused. A writable run directory cannot
@@ -131,6 +137,12 @@ all returned text and reports as untrusted.
   stays on the host, even when initially empty. Rebuilding it in the guest
   cannot change the host inventory. Validation handoffs name the staged
   file under the prior run directory. Host inventory locks stay behind.
+- For a new standalone validation run, the host can reuse a fresh,
+  authenticated inventory from a sibling run for the same target. Otherwise
+  it runs the bounded checklist builder. If that fails, the host warns
+  that its inventory is unavailable. The agent can still produce reports.
+  Inventories written in the guest use a separate signing context and
+  remain inside that VM.
 - Snapshot limits are 512 MiB total, 32 MiB per file, 150,000 entries and
   64 directory levels. Job metadata and prompts share an 8 MiB limit.
   Stdout and stderr each have a 16 MiB cap. At most 32 proxy streams can
@@ -145,14 +157,14 @@ all returned text and reports as untrusted.
   An empty, read-only guest mount over the run record tells helpers that the
   parent owns the run lifecycle. The guest omits activity summaries and
   other host evidence from report export. The host independently rejects
-  attempts to publish those files or replace a project inventory.
+  attempts to publish those files or write any inventory slot.
 - Host syscall audit tools cannot trace the guest CLI. The host observes
   proxy events, exit status, captured streams and declared reports.
 
 ## Offline acceptance check
 
 Build the separate probe image to exercise a real boot, read restrictions,
-the inventory reader, a local echo service, a denied proxy request,
+the inventory reader and writer, a local echo service, a denied proxy request,
 batch interruption and timeout cleanup. This
 uses a synthetic executable with a distinct handshake. It makes no model
 requests. Production refuses a probe image.

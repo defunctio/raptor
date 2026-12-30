@@ -634,6 +634,56 @@ def build_checklist(target: Path, output_dir: Path) -> bool:
     return True
 
 
+def _verified_validation_inventory(target: Path, parent: Path, output: Path) -> dict | None:
+    """Only reissue fresh, authenticated host data for the same target."""
+    from core.inventory import CHECKLIST_DIR_NAME, CHECKLIST_INDEX_NAME, read_checklist
+    from core.inventory.checklist_frame_mac import FRAME_VERIFIED
+    from packages.exploitability_validation.orchestrator import ValidationOrchestrator
+
+    # Use the validation reader's containment and age limits. Do not
+    # dereference a project link to seed a new standalone run.
+    slot = parent / "checklist.json"
+    shards = parent / CHECKLIST_DIR_NAME
+    if not parent.is_relative_to(output.parent) or slot.is_symlink() or shards.is_symlink():
+        return None
+    source = shards / CHECKLIST_INDEX_NAME if shards.is_dir() else slot
+    if source.is_symlink() or not source.is_file():
+        return None
+    if time.time() - source.stat().st_mtime > ValidationOrchestrator._PARENT_CHECKLIST_TTL_SECONDS:
+        return None
+    frames: list[str] = []
+    data = read_checklist(parent, frame_sink=frames.append)
+    if (frames != [FRAME_VERIFIED] or data.get("target_path") != str(target)
+            or not isinstance(data.get("files"), list)):
+        return None
+    return data
+
+
+def _prepare_validation_inventory(target: Path, parent: Path, output: Path) -> None:
+    """Provision a standalone inventory before untrusted guest work begins.
+
+    The guest can rebuild its local copy, but its signing key is disposable.
+    Never re-sign a guest document or promote an unverified parent frame.
+    Project slots (including dangling links) belong to the lifecycle owner.
+    """
+    from core.inventory import CHECKLIST_DIR_NAME, save_checklist
+
+    slots = ("checklist.json", CHECKLIST_DIR_NAME, "checklist.lock")
+    if any(os.path.lexists(output / name) for name in slots):
+        return
+    try:
+        data = _verified_validation_inventory(target, parent, output)
+        if data is not None:
+            save_checklist(output, data)
+            return
+    except (OSError, ValueError, RuntimeError):
+        logger.warning("Could not reuse the parent validation inventory")
+    # Use the same bounded mechanical builder as the understand pre-pass.
+    # A local build failure must not make a guest-created slot authoritative.
+    if not build_checklist(target, output):
+        logger.warning("Host validation inventory unavailable. Guest inventory will remain private.")
+
+
 # ---------------------------------------------------------------------------
 # Signal-sorted truncation.
 # ---------------------------------------------------------------------------
@@ -912,6 +962,10 @@ def run_skill_dispatch(
                     ran=False, skipped_reason=e.reason, run_dir=run_dir,
                     duration_s=time.monotonic() - t0)
 
+        if command == "validate" and parent_run_dir is not None:
+            parent = parent_run_dir.resolve()
+            if parent in context_dirs:
+                _prepare_validation_inventory(target, parent, run_dir)
         prompt = build_prompt(run_dir)
 
         from core.llm.cc_adapter import CCDispatchConfig

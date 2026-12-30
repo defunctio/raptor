@@ -111,7 +111,7 @@ def test_agentic_launcher_writes_pointer_into_validate_dir(tmp_path):
     agentic_out.mkdir()
     # Build a checklist at agentic_out/checklist.json so the
     # launcher has something to point at.
-    from core.inventory import build_inventory
+    from core.inventory import build_inventory, read_checklist
     build_inventory(str(target), str(agentic_out))
     assert (agentic_out / "checklist.json").is_file()
 
@@ -144,6 +144,7 @@ def test_agentic_launcher_writes_pointer_into_validate_dir(tmp_path):
         if pointer_path.is_file():
             captured["pointer"] = json.loads(pointer_path.read_text())
             captured["validate_dir"] = output_path
+            captured["inventory"] = read_checklist(output_path)
         # Return a fake successful CompletedProcess.
         rc_mock = MagicMock()
         rc_mock.returncode = 0
@@ -175,6 +176,7 @@ def test_agentic_launcher_writes_pointer_into_validate_dir(tmp_path):
 
     # Pointer carries all three documented fields.
     pointer = captured["pointer"]
+    assert captured["inventory"]["files"] == read_checklist(agentic_out)["files"]
     assert "checklist_path" in pointer
     assert "expected_target_path" in pointer
     assert "expected_root_dir" in pointer
@@ -196,6 +198,85 @@ def test_agentic_launcher_writes_pointer_into_validate_dir(tmp_path):
 # ---------------------------------------------------------------------------
 # E2E: launcher pointer write → orchestrator Stage 0 reuse → Stage B demote
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_standalone_validation_inventory_uses_host_signer(tmp_path, monkeypatch, sharded):
+    import secrets
+
+    from core import inventory
+    from core.inventory import checklist_frame_mac as frames
+    from core.orchestration import skill_dispatch
+    from core.sandbox.agent_vm import guest, transfer
+    from core.source.streams import owned_fd
+
+    target, previous, child, inside = (tmp_path / p for p in ("source", "previous", "child", "guest"))
+    for path in (target, previous, child, inside):
+        path.mkdir()
+    host_key, guest_key = secrets.token_bytes(32), secrets.token_bytes(32)
+    monkeypatch.setattr(frames, "_load_or_create_key", lambda: host_key)
+    monkeypatch.setattr(frames, "_load_verify_key", lambda **kwargs: host_key)
+    original = {"target_path": str(target), "files": [{"path": "host.txt"}]}
+    with monkeypatch.context() as storage:
+        if sharded:
+            storage.setattr(inventory, "_MAX_CHECKLIST_BYTES", 1)
+        inventory.save_checklist(previous, original)
+    with patch.object(skill_dispatch, "build_checklist") as rebuild:
+        skill_dispatch._prepare_validation_inventory(target, previous, child)
+        rebuild.assert_not_called()
+
+    # A fresh guest can sign its local inventory, but only the host can
+    # issue one that the host reader will authenticate in the child slot.
+    with monkeypatch.context() as local:
+        local.setattr(frames, "_load_or_create_key", lambda: guest_key)
+        local.setattr(frames, "_load_verify_key", lambda **kwargs: guest_key)
+        inventory.save_checklist(inside, {"files": [{"path": "guest.txt"}]})
+        assert inventory.read_checklist(inside)["files"] == [{"path": "guest.txt"}]
+    (inside / "validation-report.md").write_text("complete")
+    result = transfer.Result(allow_reports=True)
+    monkeypatch.setattr(guest, "_send", lambda fd, tag, data=b"": result.receive(tag, data))
+    guest._export(-1, inside, set())
+    result.receive(b"R", bytes(4))
+    with owned_fd(transfer.open_root(child)) as fd:
+        result.publish(fd)
+    seen = []
+    assert inventory.read_checklist(child, frame_sink=seen.append) == original
+    assert seen == [frames.FRAME_VERIFIED]
+    assert (child / "validation-report.md").read_text() == "complete"
+
+
+@pytest.mark.parametrize("case", ["stale", "wrong-target", "unsigned", "missing", "project", "existing"])
+def test_validation_inventory_rebuilds_only_in_empty_standalone_slot(tmp_path, monkeypatch, case):
+    import os
+    import secrets
+
+    from core import inventory
+    from core.inventory import checklist_frame_mac as frames
+    from core.orchestration import skill_dispatch
+
+    target, previous, child = (tmp_path / p for p in ("source", "previous", "child"))
+    for path in (target, previous, child):
+        path.mkdir()
+    key = secrets.token_bytes(32)
+    monkeypatch.setattr(frames, "_load_or_create_key", lambda: None if case == "unsigned" else key)
+    monkeypatch.setattr(frames, "_load_verify_key", lambda **kwargs: key)
+    if case != "missing":
+        recorded = previous if case == "wrong-target" else target
+        inventory.save_checklist(previous, {"files": [], "target_path": str(recorded)})
+    if case == "stale":
+        os.utime(previous / "checklist.json", (1, 1))
+    if case == "project":
+        (child / "checklist.json").symlink_to("../checklist.json")
+    if case == "existing":
+        (child / "checklist").mkdir()
+    initial = list(child.iterdir())
+    with patch.object(skill_dispatch, "build_checklist", return_value=True) as rebuild:
+        skill_dispatch._prepare_validation_inventory(target, previous, child)
+        if case in ("project", "existing"):
+            rebuild.assert_not_called()
+        else:
+            rebuild.assert_called_once_with(target, child)
+    assert list(child.iterdir()) == initial
 
 
 @pytest.mark.parametrize("origin", ["agentic", "audit"])
