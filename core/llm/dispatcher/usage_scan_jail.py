@@ -267,6 +267,7 @@ def _ready_timeout_s() -> float:
 def _empty_usage() -> "dict":
     return {
         "model": None,
+        "usage_complete": False,
         "input_tokens": 0,
         "output_tokens": 0,
         "cache_read_tokens": 0,
@@ -292,6 +293,10 @@ def _validate_verdict(payload: bytes) -> "dict":
     if not isinstance(obj, dict):
         raise _ProtocolError("verdict frame is not a JSON object")
     out = _empty_usage()
+    complete = obj.get("usage_complete", False)
+    if type(complete) is not bool:
+        raise _ProtocolError("usage completeness violates type contract")
+    out["usage_complete"] = complete
     model = obj.get("model")
     if model is not None:
         if not isinstance(model, str):
@@ -308,6 +313,8 @@ def _validate_verdict(payload: bytes) -> "dict":
             # values — a frame violating it is a deviating worker.
             raise _ProtocolError(f"{key} field violates type/range contract")
         out[key] = min(v, _MAX_TOKEN_COUNT)
+        if out[key] != v:
+            out["usage_complete"] = False
     return out
 
 
