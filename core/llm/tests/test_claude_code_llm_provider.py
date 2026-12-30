@@ -244,6 +244,7 @@ def test_generate_disables_internal_cc_tools(monkeypatch) -> None:
 
     cmd = captured["cmd"]
     assert "--allowed-tools" in cmd
+    assert cmd[cmd.index("--tools") + 1] == ""
     tools_idx = cmd.index("--allowed-tools") + 1
     assert cmd[tools_idx] == ""
 
@@ -512,6 +513,7 @@ def test_generate_structured_disables_internal_cc_tools(monkeypatch) -> None:
     p.generate_structured("compute", {"type": "object"})
 
     cmd = captured["cmd"]
+    assert cmd[cmd.index("--tools") + 1] == ""
     tools_idx = cmd.index("--allowed-tools") + 1
     assert cmd[tools_idx] == ""
 

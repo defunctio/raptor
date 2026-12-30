@@ -143,6 +143,10 @@ def _cheap_fp_check(
             task_type=TaskType.VERDICT_BINARY,
         )
     except Exception as e:                              # noqa: BLE001
+        from core.llm.budget_errors import is_budget_exceeded_error
+
+        if is_budget_exceeded_error(e):
+            raise
         logger.debug(
             "Cheap FP check failed (falling through to full): %s", e,
         )

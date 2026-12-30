@@ -8,6 +8,13 @@ __pycache__/
 .pytest_cache/
 .test_durations
 
+# Local VM images and guest executables
+/vm/agent/claude
+/vm/agent/image/
+initramfs.cpio.gz
+vmlinuz
+probe-only
+
 # RAPTOR startup
 .startup-output
 

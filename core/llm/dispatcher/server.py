@@ -1206,6 +1206,8 @@ _SERVICE_TMP_BASE = os.environ.get("_RAPTOR_SERVICE_TMP_BASE")
 # an indirect address. Socket storage always stays in the caller's base. Measured against "llm-child.sock" — the longest
 # socket name in the dir — so the budget covers its siblings too.
 _SUN_PATH_BUDGET = 100
+# Keep the worker's final spend read below the admin client's 10 s timeout.
+_CHILD_SETTLE_TIMEOUT_S = 5.0
 
 
 @dataclass
@@ -1229,7 +1231,9 @@ class _TokenRecord:
     reserved_usd: float = 0.0              # in-flight request reservations
     model_allowlist: frozenset | None = None   # normalized ids; None = any
     unpriced_requests: int = 0             # usage seen but model unpriced
+    unscanned_requests: int = 0            # missing or incomplete usage
     last_model: str | None = None
+    requests_in_flight: int = 0            # admitted, including zero-reserve calls
 
 
 @dataclass(frozen=True)
@@ -1343,6 +1347,7 @@ class _UsageScanner:
         self._head = bytearray()
         self._tail = bytearray()
         self.truncated = False
+        self.expects_usage = True
         self._content_type: str | None = None
 
     def set_content_type(self, value: str | None) -> None:
@@ -1509,6 +1514,7 @@ class LLMDispatcher:
 
         self._tokens: dict[str, _TokenRecord] = {}
         self._tokens_lock = threading.Lock()
+        self._child_settled = threading.Condition(self._tokens_lock)
 
         # Optional loopback TCP plane for CLI children (see
         # enable_loopback_listener). Not started unless a caller asks.
@@ -1918,12 +1924,23 @@ class LLMDispatcher:
         ))
         return True
 
-    def child_spend(self, token_id: str) -> dict | None:
-        """Spend/limits snapshot for one child token (by public id)."""
-        with self._tokens_lock:
+    def child_spend(
+        self, token_id: str, *, wait_for_settlement: bool = False,
+    ) -> dict | None:
+        """Optionally drain admitted calls after revocation, then take a snapshot.
+
+        Admission and revocation share this lock. The condition releases it
+        while waiting so handlers can book partial responses and finish.
+        A nonzero count identifies a lower bound after the bounded wait.
+        """
+        with self._child_settled:
             rec = self._child_by_id_locked(token_id)
             if rec is None:
                 return None
+            if wait_for_settlement and rec.status == "revoked":
+                self._child_settled.wait_for(
+                    lambda: rec.requests_in_flight == 0, timeout=_CHILD_SETTLE_TIMEOUT_S,
+                )
             return {
                 "token_id": rec.token_id,
                 "label": rec.worker_label,
@@ -1931,7 +1948,9 @@ class LLMDispatcher:
                 "spent_usd": rec.spent_usd,
                 "budget_usd": rec.budget_usd,
                 "requests_made": rec.requests_made,
+                "requests_in_flight": rec.requests_in_flight,
                 "unpriced_requests": rec.unpriced_requests,
+                "unscanned_requests": rec.unscanned_requests,
                 "last_model": rec.last_model,
                 "expires_at": rec.expires_at,
             }
@@ -2035,20 +2054,18 @@ class LLMDispatcher:
             )), 0.0
         reserve = 0.0
         with self._tokens_lock:
+            # Validation precedes body parsing. Revocation could have won
+            # during that interval, including after the final spend read.
+            if rec.status == "revoked":
+                return (401, "token revoked"), 0.0
             rec.last_model = model
-            if rec.budget_usd is not None:
-                if rec.spent_usd >= rec.budget_usd:
-                    rec.status = "exhausted"
-                    return (402, (
-                        f"scoped token budget exhausted: spent "
-                        f"${rec.spent_usd:.4f} of ${rec.budget_usd:.4f}"
-                    )), 0.0
-                if _is_cost_free_endpoint(upstream_path):
-                    # Free endpoint: nothing to reserve, no ceiling to
-                    # derive. (count_tokens carries no max_tokens, so
-                    # the priced-model ceiling below would price a
-                    # full-window response and 402 small budgets.)
-                    return None, 0.0
+            if rec.budget_usd is not None and rec.spent_usd >= rec.budget_usd:
+                rec.status = "exhausted"
+                return (402, (
+                    f"scoped token budget exhausted: spent "
+                    f"${rec.spent_usd:.4f} of ${rec.budget_usd:.4f}"
+                )), 0.0
+            if rec.budget_usd is not None and not _is_cost_free_endpoint(upstream_path):
                 ceiling = _request_cost_ceiling_usd(
                     model, max_tokens, len(body),
                 )
@@ -2094,6 +2111,7 @@ class LLMDispatcher:
                             f"${rec.budget_usd - rec.spent_usd:.4f}"
                         )), 0.0
                 rec.reserved_usd += reserve
+            rec.requests_in_flight += 1
         return None, reserve
 
     def _release_child_reservation(
@@ -2108,8 +2126,11 @@ class LLMDispatcher:
         ``finally``); actual cost has by then been settled onto
         ``spent_usd`` by :meth:`_book_child_usage` where a response
         was seen."""
-        with self._tokens_lock:
+        with self._child_settled:
             rec.reserved_usd = max(0.0, rec.reserved_usd - reserved_usd)
+            rec.requests_in_flight -= 1
+            if not rec.requests_in_flight:
+                self._child_settled.notify_all()
 
     def _book_child_usage(
         self, rec: _TokenRecord, scanner: _UsageScanner,
@@ -2141,11 +2162,16 @@ class LLMDispatcher:
         # a free call — it must be loud, or an oversize response is a
         # silent spend-cap bypass.
         unscanned = scanner.truncated and not saw_usage
+        # A partial SSE start can be priced, yet still omit the final
+        # output count. A clean HTTP EOF alone cannot prove completion.
+        incomplete = scanner.expects_usage and (aborted or usage.get("usage_complete") is not True)
         with self._tokens_lock:
             if cost:
                 rec.spent_usd += cost
             if saw_usage and not priced:
                 rec.unpriced_requests += 1
+            if unscanned or scan_failed or incomplete:
+                rec.unscanned_requests += 1
             if usage.get("model"):
                 rec.last_model = usage["model"]
         if saw_usage and not priced:
@@ -2183,6 +2209,7 @@ class LLMDispatcher:
                 "output_tokens": usage["output_tokens"],
                 "priced": priced,
                 "unscanned_response": unscanned,
+                "incomplete_usage": incomplete,
                 "scan_failed": scan_failed,
                 "usage_scan_tier": usage.get("usage_scan_tier"),
             },
@@ -3199,6 +3226,7 @@ def _make_request_handler(
                     )
                     return
                 scanner = _UsageScanner()
+                scanner.expects_usage = not _is_cost_free_endpoint(upstream_path)
                 # REPLACE the client's accept-encoding, all case
                 # variants — dict-assigning only the canonical
                 # spelling left e.g. undici's lowercase
@@ -3353,6 +3381,8 @@ def _make_request_handler(
                     on_retry=_note_stale_retry,
                 ) as up:
                     watcher.attach_response(up)
+                    if scanner is not None and not 200 <= up.status_code < 300:
+                        scanner.expects_usage = False
                     if watcher.worker_gone.is_set():
                         # The worker left during the head dwell. The
                         # watcher could not interrupt the blocked
@@ -3771,7 +3801,9 @@ def _make_request_handler(
                     from urllib.parse import parse_qs, urlsplit
                     qs = parse_qs(urlsplit(self.path).query)
                     token_id = (qs.get("token_id") or [""])[0]
-                snapshot = dispatcher.child_spend(token_id)
+                snapshot = dispatcher.child_spend(
+                    token_id, wait_for_settlement=payload.get("wait_for_settlement") is True,
+                )
                 if snapshot is None:
                     self._send_simple(404, "unknown token_id")
                     return

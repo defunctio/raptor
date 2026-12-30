@@ -78,7 +78,9 @@ def hermetic_invalid_dns(monkeypatch):
     real = _proxy_mod.EgressProxy._cached_getaddrinfo
 
     async def _stubbed(self, host, port):
-        if host.endswith(".invalid"):
+        # DNS names are case-insensitive. Mixed-case allowlist tests
+        # must never wait for a host resolver or send it a query.
+        if host.lower().rstrip(".").endswith(".invalid"):
             raise _socket.gaierror(
                 _socket.EAI_NONAME, "Name or service not known")
         return await real(self, host, port)

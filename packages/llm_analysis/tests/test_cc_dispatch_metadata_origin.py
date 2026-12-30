@@ -8,10 +8,9 @@ from packages.llm_analysis import cc_dispatch
 def test_cc_metadata_ignores_inner_claims_and_keeps_outer_usage(
     tmp_path, monkeypatch, cc_spawn_machinery_enabled,
 ):
-    import core.sandbox as sandbox
-    from core.llm import cc_proxy_hosts
 
     inner = {"finding_id": "owned", "is_true_positive": True, "cost_usd": 999,
+             "proxy_settlement": "settled", "cost_is_lower_bound": False,
              "_tokens": 999, "analysed_by": "spoofed-model", "duration_seconds": 999}
     outputs = iter((
         {"structured_output": inner},
@@ -25,10 +24,7 @@ def test_cc_metadata_ignores_inner_claims_and_keeps_outer_usage(
     def run(cmd, **kwargs):
         return SimpleNamespace(returncode=0, stdout=json.dumps(next(outputs)), stderr="")
 
-    monkeypatch.setattr(sandbox, "run_untrusted_networked", run)
-    monkeypatch.setattr(cc_dispatch, "cc_subprocess_env", lambda **kwargs: {})
-    monkeypatch.setattr(cc_proxy_hosts, "readable_paths_for_cc_dispatch", lambda *args: [])
-    monkeypatch.setattr(cc_proxy_hosts, "proxy_hosts_for_cc_dispatch", lambda *args: [])
+    monkeypatch.setattr(cc_dispatch, "run_cc_agent", run)
     repo = tmp_path / "repo"
     repo.mkdir()
     out = tmp_path / "out"

@@ -10,7 +10,14 @@ from runtime_universe import runtime_file_universe
 
 ROOT = Path(__file__).resolve().parents[2]
 REGISTRY = ROOT / '.github/sandbox-wrapper-tests.json'
-_EXECUTORS = {'run', 'sandbox', 'run_untrusted', 'run_untrusted_networked'}
+_SANDBOX = {'run', 'sandbox', 'run_untrusted', 'run_untrusted_networked', 'run_agent_vm'}
+_POLICY = {
+    'core.sandbox': _SANDBOX,
+    'core.sandbox.context': _SANDBOX,
+    'core.sandbox.agent_vm.runner': {'run_agent_vm'},
+    'core.llm.cc_agent': {'run_cc_agent'},
+}
+_EXECUTORS = set().union(*_POLICY.values())
 
 
 def policy_entrypoints(path: Path) -> list[str]:
@@ -25,12 +32,14 @@ def policy_entrypoints(path: Path) -> list[str]:
         text = path.read_text(encoding='utf-8')
         # Python normalizes identifiers before building the AST. A raw-text
         # shortcut must retain equivalent spellings such as fullwidth names.
-        if "sandbox" not in text and (text.isascii() or "sandbox" not in unicodedata.normalize("NFKC", text)):
-            return []
+        if "sandbox" not in text and "cc_agent" not in text:
+            normal = text if text.isascii() else unicodedata.normalize("NFKC", text)
+            if "sandbox" not in normal and "cc_agent" not in normal:
+                return []
         tree = ast.parse(text)
     except (SyntaxError, UnicodeError):
         return []  # non-Python libexec launchers
-    names, modules, calls = set(), set(), []
+    names, qualified_names, calls = set(), set(), []
     class Visitor(ast.NodeVisitor):
         def __init__(self):
             self.scope = []
@@ -44,13 +53,16 @@ def policy_entrypoints(path: Path) -> list[str]:
             self.scope.pop()
         visit_AsyncFunctionDef = visit_FunctionDef
         def visit_ImportFrom(self, node):
-            if node.module in ('core.sandbox', 'core.sandbox.context'):
-                names.update(alias.asname or alias.name for alias in node.names if alias.name in _EXECUTORS)
-            if node.module == 'core':
-                modules.update(alias.asname or alias.name for alias in node.names if alias.name == 'sandbox')
+            for alias in node.names:
+                name = alias.asname or alias.name
+                if alias.name in _POLICY.get(node.module, ()):
+                    names.add(name)
+                module = f"{node.module}.{alias.name}"
+                qualified_names.update(name + '.' + fn for fn in _POLICY.get(module, ()))
         def visit_Import(self, node):
-            modules.update(alias.asname or alias.name for alias in node.names
-                           if alias.name in ('core.sandbox', 'core.sandbox.context'))
+            for alias in node.names:
+                name = alias.asname or alias.name
+                qualified_names.update(name + '.' + fn for fn in _POLICY.get(alias.name, ()))
         def visit_Call(self, node):
             target = node.func
             if (isinstance(target, ast.Name)
@@ -63,7 +75,6 @@ def policy_entrypoints(path: Path) -> list[str]:
     Visitor().visit(tree)
     # Imports have always been collected file-wide, including those appearing
     # after a call. Keep that behavior while visiting each node only once.
-    qualified_names = {module + '.' + executor for module in modules for executor in _EXECUTORS}
     found = set()
     for target, scope in calls:
         direct = isinstance(target, ast.Name) and target.id in names

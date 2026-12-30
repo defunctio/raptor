@@ -33,6 +33,15 @@ if TYPE_CHECKING:  # annotation-only; no runtime import (tiers imports us)
 SANDBOX_ENGAGE_EXIT_CODE = 3
 
 
+class AgentVMExecutionError(OSError):
+    """The job may have run. Its bounded output is for accounting only."""
+
+    def __init__(self, message: str, *, stdout: bytes = b"") -> None:
+        # Keep guest bytes out of exception arguments, logs and repr.
+        super().__init__(message)
+        self.stdout = stdout
+
+
 class SandboxSetupError(BaseException):
     """Raised when sandbox isolation could not ENGAGE for a run.
 

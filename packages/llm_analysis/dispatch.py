@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from typing import Any
 
 # Error classification moved to the shared consumer-side envelope
@@ -19,6 +20,7 @@ from typing import Any
 # provider phrasings ("model refused", content_filter, "blocked by").
 # The aliased names below stay as thin aliases: they are this
 # package's documented seam (tests and callers import them from here).
+from core.llm.cost import INCOMPLETE_SETTLEMENTS, sanitize_cost, sanitize_iterations
 from core.llm.structured_call import (
     classify_error_text as _classify_error,
 )
@@ -26,6 +28,7 @@ from core.llm.structured_call import (
     is_auth_error_text as _is_auth_error,
 )
 from core.run.finding_status import read_verdict
+from core.sandbox.agent_vm.cancellation import ReviewBatch, current_batch
 from core.security.log_sanitisation import escape_nonprintable
 
 logger = logging.getLogger(__name__)
@@ -99,9 +102,11 @@ class DispatchResult:
     def __init__(self, result: dict[str, Any], cost: float = 0.0,
                  tokens: int = 0, model: str = "", duration: float = 0.0,
                  quality: float = 1.0, resolved_model: str | None = None,
-                 thinking_tokens: int = 0) -> None:
+                 thinking_tokens: int = 0, proxy_settlement: str | None = None) -> None:
         self.result = result
         self.cost = cost
+        # A pending or unavailable child ledger gives a lower bound only.
+        self.proxy_settlement = proxy_settlement
         self.tokens = tokens
         self.model = model
         self.duration = duration
@@ -115,6 +120,16 @@ class DispatchResult:
         # dict so consensus/judge can record scorecard reliability against the
         # concrete model version, not the drifting alias.
         self.resolved_model = resolved_model
+
+
+def _proxy_fields(result: DispatchResult | None) -> dict[str, Any]:
+    """Report the host ledger's state even for an error with zero known cost."""
+    status = getattr(result, "proxy_settlement", None)
+    if status in INCOMPLETE_SETTLEMENTS:
+        return {"proxy_settlement": status, "cost_is_lower_bound": True}
+    if status == "settled":
+        return {"proxy_settlement": status}
+    return {}
 
 
 class DispatchTask:
@@ -175,6 +190,9 @@ class DispatchTask:
     ) -> dict[str, Any]:
         """Post-process a single result. Default: return result dict with metadata."""
         out = dict(result.result)
+        out.pop("proxy_settlement", None)
+        out.pop("cost_is_lower_bound", None)
+        out.update(_proxy_fields(result))
         if result.cost > 0:
             out["cost_usd"] = result.cost
         if result.duration > 0:
@@ -254,6 +272,25 @@ def _breaker_should_open(consec: int, completed: int) -> bool:
     """
     return ((consec >= 3 and completed == consec)
             or consec >= _BREAKER_PROVEN_THRESHOLD)
+
+
+@contextmanager
+def _review_pool(workers: int, batch: ReviewBatch):
+    """Stop the queue before executor exit can start further billable jobs."""
+    executor = ThreadPoolExecutor(max_workers=workers)
+    try:
+        yield executor
+        # After a breaker or auth abort, a running call can still raise a
+        # terminal error. Join inside the interrupt handler and check the
+        # batch before the ordinary straggler sweep can turn it into a row.
+        if batch.failure is None:
+            executor.shutdown(wait=True)
+        if batch.failure is not None:
+            raise batch.failure
+    except BaseException as exc:
+        batch.cancel(exc)
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
 
 
 def dispatch_task(
@@ -426,9 +463,13 @@ def _dispatch_inner(
         lookup matches the recorded response."""
         return getattr(m, "model_name", None) or str(m)
 
-    with ThreadPoolExecutor(max_workers=max_parallel) as executor:
-        futures = {}
+    batch = current_batch() or ReviewBatch()
+    futures: dict[Future, tuple[Any, Any]] = {}
+    with _review_pool(max_parallel, batch) as executor:
         for model, item in work:
+            if batch.failure is not None:
+                raise batch.failure
+
             def _do_one(m=model, it=item):
                 # Circuit-breaker enforcement. All (model, item)
                 # futures are pre-submitted before the drain loop
@@ -467,9 +508,26 @@ def _dispatch_inner(
                 defense_telemetry.record_preflight(hit=pf.has_injection_indicators)
                 schema = task.get_schema(it)
                 with _throttle.acquire_sync():
-                    return dispatch_fn(prompt, schema, system_prompt, task.temperature, m)
+                    batch.check()
+                    response = dispatch_fn(prompt, schema, system_prompt, task.temperature, m)
+                # Book in the worker, before publishing the result. SIGINT can
+                # interrupt the caller even before submit() returns a Future.
+                # Normal collection, circuit-breaker cleanup and cancellation
+                # must never re-book a response.
+                status = getattr(response, "proxy_settlement", None)
+                if status in INCOMPLETE_SETTLEMENTS:
+                    cost_tracker.record_incomplete_settlement(status)
+                cost = sanitize_cost(getattr(response, "cost", 0))
+                tokens = sanitize_iterations(getattr(response, "tokens", 0))
+                thinking = sanitize_iterations(getattr(response, "thinking_tokens", 0))
+                if cost or tokens or thinking:
+                    cost_tracker.add_cost(
+                        getattr(response, "model", "") or "unknown", cost,
+                        tokens=tokens, thinking_tokens=thinking,
+                    )
+                return response
 
-            future = executor.submit(_do_one)
+            future = executor.submit(batch.run, _do_one)
             futures[future] = (model, item)
 
         # Which futures the drain loop below actually consumed — the
@@ -477,6 +535,8 @@ def _dispatch_inner(
         drained_futures: set[Future] = set()
 
         for future in as_completed(futures):
+            if batch.failure is not None:
+                raise batch.failure
             drained_futures.add(future)
             model, item = futures[future]
             item_id = task.get_item_id(item)
@@ -484,6 +544,7 @@ def _dispatch_inner(
             completed += 1
             elapsed = time.monotonic() - start
 
+            dispatch_result = None
             try:
                 dispatch_result = future.result()
                 payload = getattr(dispatch_result, "result", None)
@@ -492,28 +553,16 @@ def _dispatch_inner(
                 # let an ``{"error": ""}`` envelope ride the success
                 # path and reset the circuit breaker.
                 if isinstance(payload, dict) and "error" in payload:
-                    # Error envelope from a non-raising dispatch path —
-                    # book any cost the failed call still burned (a CC
-                    # timeout can bill before dying), then route the
-                    # failure through the except-branch below so the
-                    # circuit breaker / auth abort / telemetry see it.
-                    _err_cost = getattr(dispatch_result, "cost", 0) or 0
-                    _err_tokens = getattr(dispatch_result, "tokens", 0) or 0
+                    # Worker usage is already recorded. Only update progress.
+                    running_cost += sanitize_cost(getattr(dispatch_result, "cost", 0))
                     _err_model = getattr(dispatch_result, "model", "") or ""
-                    if _err_cost > 0 or _err_tokens > 0:
-                        cost_tracker.add_cost(
-                            _err_model or "unknown", _err_cost,
-                            tokens=_err_tokens,
-                        )
-                        running_cost += _err_cost
                     raise _ErrorDictResult(
                         str(payload.get("error")), model_name=_err_model,
                     )
                 processed = task.process_result(item, dispatch_result)
                 processed["finding_id"] = item_id
                 processed["_quality"] = getattr(dispatch_result, "quality", 1.0)
-                item_cost = processed.get("cost_usd", 0)
-                running_cost += item_cost
+                running_cost += sanitize_cost(getattr(dispatch_result, "cost", 0))
                 results.append(processed)
                 # Reset this model's consecutive-failure counter
                 # — successful response means we're not in a
@@ -547,45 +596,6 @@ def _dispatch_inner(
                     from core.security.prompt_envelope import nonce_leaked_in
                     if nonce_leaked_in(nonce, raw_text):
                         processed["_nonce_leaked"] = True
-
-                # Feed costs AND tokens to tracker. Pre-fix only
-                # `cost` was passed; the dispatch_result already
-                # carried `tokens` (provider-reported usage from
-                # external LLM clients, or _tokens parsed from CC
-                # subprocess envelope). CostTracker stored token
-                # totals (`_total_tokens`, `_thinking_tokens`)
-                # but they stayed at 0 across every run because
-                # this single call site was the funnel and it
-                # dropped the kwarg. `get_summary()` then
-                # reported `total_tokens: 0` regardless of actual
-                # usage, breaking telemetry, cost-per-token
-                # diagnostics, and the model-economy reports the
-                # operator UI surfaces.
-                # Pre-fix the gate was `if item_cost > 0:`,
-                # which dropped CC zero-cost responses entirely
-                # — neither the cost (0, fine) NOR the TOKEN
-                # COUNT got recorded. CC subprocess invocations
-                # (`claude -p`) are billed at the parent layer
-                # but produce real token usage that the
-                # downstream model-economy report needs to
-                # surface.
-                #
-                # Run the gate as `cost > 0 OR tokens > 0`:
-                # zero-cost responses with token usage still
-                # contribute to token telemetry, while
-                # truly-empty responses (no cost, no tokens —
-                # error envelopes, immediate refusals) skip
-                # cleanly.
-                model_name = processed.get("analysed_by", "unknown")
-                item_tokens = getattr(dispatch_result, "tokens", 0) or 0
-                item_thinking = getattr(
-                    dispatch_result, "thinking_tokens", 0,
-                ) or 0
-                if item_cost > 0 or item_tokens > 0 or item_thinking > 0:
-                    cost_tracker.add_cost(
-                        model_name, item_cost, tokens=item_tokens,
-                        thinking_tokens=item_thinking,
-                    )
 
                 # Progress line. `display` derives from the scanned
                 # (hostile) repo — file basenames, group criterion
@@ -671,7 +681,8 @@ def _dispatch_inner(
                     model_name = e.model_name
                 results.append({"finding_id": item_id, "error": err_str,
                                 "error_type": error_type,
-                                "analysed_by": model_name})
+                                "analysed_by": model_name,
+                                **_proxy_fields(dispatch_result)})
                 display = escape_nonprintable(task.get_item_display(item))
                 prefix = (
                     f"  [{task.name} {completed}/{total} "
@@ -822,16 +833,7 @@ def _dispatch_inner(
                 # (mirrors the drain loop's envelope handling).
                 if isinstance(payload, dict) and "error" in payload:
                     err_str = str(payload.get("error"))
-                    _err_cost = getattr(dispatch_result, "cost", 0) or 0
-                    _err_tokens = getattr(
-                        dispatch_result, "tokens", 0) or 0
-                    _err_model = getattr(
-                        dispatch_result, "model", "") or ""
-                    if _err_cost > 0 or _err_tokens > 0:
-                        cost_tracker.add_cost(
-                            _err_model or "unknown", _err_cost,
-                            tokens=_err_tokens,
-                        )
+                    _err_model = getattr(dispatch_result, "model", "") or ""
                     if _err_model:
                         model_name = _err_model
             if err_str is None:
@@ -843,18 +845,6 @@ def _dispatch_inner(
                     processed["finding_id"] = item_id
                     processed["_quality"] = getattr(
                         dispatch_result, "quality", 1.0)
-                    item_cost = processed.get("cost_usd", 0)
-                    item_tokens = getattr(
-                        dispatch_result, "tokens", 0) or 0
-                    item_thinking = getattr(
-                        dispatch_result, "thinking_tokens", 0) or 0
-                    if (item_cost > 0 or item_tokens > 0
-                            or item_thinking > 0):
-                        cost_tracker.add_cost(
-                            processed.get("analysed_by", "unknown"),
-                            item_cost, tokens=item_tokens,
-                            thinking_tokens=item_thinking,
-                        )
                     # Nonce-leak check, mirroring the drain's success
                     # path: the leak flag still has consumers after an
                     # abort — the defense summary merged into run
@@ -895,7 +885,8 @@ def _dispatch_inner(
             error_type = _classify_error(err_str)
             results.append({"finding_id": item_id, "error": err_str,
                             "error_type": error_type,
-                            "analysed_by": model_name})
+                            "analysed_by": model_name,
+                            **_proxy_fields(dispatch_result)})
             # Record the straggler's failure telemetry exactly like
             # the drain loop would have (skip auth/network errors).
             if error_type not in ("auth", "timeout") and profile_name:

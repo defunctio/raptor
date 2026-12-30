@@ -7,7 +7,7 @@ analysis, exploit generation, patch creation, consensus, and retry.
 
 Dispatch routing:
   - External LLM configured: parallel generate_structured() / generate()
-  - No external LLM + claude on PATH: claude -p sub-agents (via cc_dispatch)
+  - No external LLM + agent VM available: claude -p sub-agents (via cc_dispatch)
   - Neither: return None (manual review)
 
 If external LLM fails entirely, falls back to CC dispatch automatically.
@@ -16,18 +16,21 @@ If external LLM fails entirely, falls back to CC dispatch automatically.
 import contextlib
 import copy
 import logging
+import math
 import os
 import sys
 import threading
 import time
 from collections import Counter
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
+from core.llm.budget_errors import is_budget_exceeded_error
 from core.reporting.formatting import format_elapsed as _format_elapsed
 from core.run.finding_status import read_verdict
+from core.sandbox.agent_vm.cancellation import ReviewBatch, current_batch
 from core.security.log_sanitisation import sanitise_for_terminal
 from packages.llm_analysis.cc_dispatch import invoke_cc_simple
 from packages.llm_analysis.finding_adapter import FindingAdapter
@@ -55,6 +58,12 @@ class CostTracker:
         self._thinking_tokens = 0
         self._max_cost = max_cost  # 0 = no limit
         self._per_model: dict[str, float] = {}
+        self._incomplete_settlements: Counter[str] = Counter()
+
+    def record_incomplete_settlement(self, status: str) -> None:
+        """A later successful job cannot close a previous job's ledger."""
+        with self._lock:
+            self._incomplete_settlements[status] += 1
 
     def add_cost(self, model_name: str, cost: float, tokens: int = 0,
                  thinking_tokens: int = 0) -> None:
@@ -198,17 +207,24 @@ class CostTracker:
 
     def get_summary(self) -> dict[str, Any]:
         with self._lock:
+            # A tiny positive ceiling can overflow even for a real charge.
+            # Omit the derived percentage when JSON cannot represent it.
+            # Budget enforcement still uses the full ratio.
+            percent = self._budget_ratio() * 100
             summary = {
                 "total_cost": round(self._total_cost, 4),
                 "total_tokens": self._total_tokens,
                 # An uncapped run uses +inf internally; JSON represents
                 # its absent ceiling as null while enforcement stays unchanged.
-                "max_cost": None if self._max_cost == float("inf") else self._max_cost,
-                "budget_used_percent": round(self._budget_ratio() * 100, 1) if self._max_cost > 0 else 0,
+                "max_cost": self._max_cost if math.isfinite(self._max_cost) else None,
+                "budget_used_percent": round(percent, 1) if math.isfinite(percent) else None,
                 "cost_by_model": {k: round(v, 4) for k, v in self._per_model.items()},
             }
             if self._thinking_tokens > 0:
                 summary["thinking_tokens"] = self._thinking_tokens
+            if self._incomplete_settlements:
+                summary["cost_is_lower_bound"] = True
+                summary["incomplete_proxy_settlements"] = dict(self._incomplete_settlements)
             return summary
 
 
@@ -783,7 +799,7 @@ def orchestrate(
 
     Dispatch routing:
     - llm_config provided (external LLM) -> parallel generate_structured()
-    - llm_config None + claude on PATH -> claude -p sub-agents
+    - llm_config None + agent VM available -> claude -p sub-agents
     - Neither -> return None
 
     If external LLM dispatch fails entirely, falls back to CC dispatch.
@@ -1103,7 +1119,7 @@ def orchestrate(
 
     if llm_config and llm_config.primary_model:
         # External LLM: dispatch via generate_structured/generate
-        from core.llm.client import LLMClient
+        from packages.llm_analysis import LLMClient
         client = LLMClient(llm_config)
         if rank_cost:
             # Pre-charge the rank spend against this client's budget:
@@ -1179,11 +1195,12 @@ def orchestrate(
             print("  Use an external LLM (GEMINI_API_KEY, OPENAI_API_KEY) or remove the helpers to enable CC dispatch", file=sys.stderr)
             return None
 
-        from core.llm.cc_adapter import resolve_claude_cli
-        claude_bin = resolve_claude_cli()
-        if not claude_bin:
-            print("\n  ✗ claude not found on PATH — cannot dispatch sub-agents", file=sys.stderr)
-            print("  Install Claude Code: npm install -g @anthropic-ai/claude-code", file=sys.stderr)
+        from core.llm.cc_agent import GUEST_AGENT
+        from core.llm.litellm_migration import require_migrated
+        from core.sandbox import check_agent_vm_available
+        require_migrated()
+        if not check_agent_vm_available():
+            print("\n  ✗ Agent VM unavailable — see docs/agent-vm.md", file=sys.stderr)
             return None
 
         def dispatch_fn(prompt, schema, system_prompt, temperature, model):
@@ -1193,7 +1210,7 @@ def orchestrate(
             # regressing the documented trust separation — operator
             # instructions and finding-derived content arrived on the
             # SAME channel from the model's perspective.
-            return invoke_cc_simple(prompt, schema, repo_path, claude_bin,
+            return invoke_cc_simple(prompt, schema, repo_path, GUEST_AGENT,
                                     out_dir, system_prompt=system_prompt)
 
         dispatch_mode = "cc_dispatch"
@@ -1263,6 +1280,8 @@ def orchestrate(
                     _pm, _pp, dispatch_fn, strict=True,
                 )
             except RuntimeError as _pe:
+                if is_budget_exceeded_error(_pe):
+                    raise
                 return _pn, _pp, None, _pe
             return _pn, _pp, _pr, None
 
@@ -1394,16 +1413,18 @@ def orchestrate(
     if (dispatch_mode == "external_llm"
             and analysis_results
             and all("error" in r for r in analysis_results)):
-        from core.llm.cc_adapter import resolve_claude_cli
-        claude_bin = resolve_claude_cli()
-        if claude_bin:
+        from core.llm.cc_agent import GUEST_AGENT
+        from core.llm.litellm_migration import require_migrated
+        from core.sandbox import check_agent_vm_available
+        require_migrated()
+        if not block_cc_dispatch and check_agent_vm_available():
             print("\n  ⚠️  All external LLM calls failed — falling back to Claude Code", file=sys.stderr)
             dispatch_mode = "cc_fallback"
 
             def dispatch_fn(prompt, schema, system_prompt, temperature, model):
                 # Same dedicated system-prompt channel as the primary
                 # CC dispatch path above — never fold into user content.
-                return invoke_cc_simple(prompt, schema, repo_path, claude_bin,
+                return invoke_cc_simple(prompt, schema, repo_path, GUEST_AGENT,
                                         out_dir, system_prompt=system_prompt)
 
             # Carry the per-model intersected profile into the
@@ -2159,7 +2180,9 @@ def orchestrate(
         else:
             parts.append(f"{orch['findings_failed']} failed")
     parts.append(f"{_format_elapsed(orch['elapsed_seconds'])} elapsed")
-    if cost_total > 0:
+    if cost_summary.get("cost_is_lower_bound"):
+        parts.append(f"${cost_total:.2f} lower bound (incomplete proxy settlement)")
+    elif cost_total > 0:
         parts.append(f"${cost_total:.2f}")
 
     print(f"\n  Orchestration complete{model_str}: {', '.join(parts)}")
@@ -2442,6 +2465,13 @@ def _gate_dispatch_fn(
     """
     def _gated(*args: Any, **kwargs: Any) -> Any:
         with gate:
+            # A sibling may have released the gate because the operator
+            # cancelled the stages while this worker was waiting.
+            batch = current_batch()
+            if batch is not None:
+                # A run-level refusal must stop all stages before a
+                # waiting worker can acquire this slot and spend again.
+                return batch.run(lambda: dispatch_fn(*args, **kwargs))
             return dispatch_fn(*args, **kwargs)
     return _gated
 
@@ -2457,7 +2487,8 @@ def _run_concurrent_stages(
     independent — no stage may read another stage's output; the tail
     block in ``orchestrate`` carries the per-stage proof.
 
-    Every stage runs to completion even when a sibling raises:
+    A caller interrupt or run-level budget stop cancels all stage batches.
+    Every stage runs to completion when a sibling raises an ordinary error:
     ``dispatch_task`` already degrades per-item failures to error
     rows, so a raising stage is a wiring bug, and tearing down
     siblings mid-LLM-call would lose paid-for results. After the join
@@ -2475,27 +2506,37 @@ def _run_concurrent_stages(
         stages[0][1]()
         return
 
-    errors: list[BaseException | None] = [None] * len(stages)
+    # Give each stage its own cancellation scope before starting any
+    # threads. A stage failure belongs to its future. An interruption of
+    # the caller must wake every active VM before waiting for the stage
+    # pools to drain their charges and stop queued reviews.
+    budget_stop: BaseException | None = None
 
-    def _runner(idx: int, fn: Callable[[], None]) -> None:
+    def stop_for_budget(error: BaseException) -> None:
+        nonlocal budget_stop
+        budget_stop = error
+        for batch in batches:
+            batch.cancel(error)
+
+    batches = [ReviewBatch(on_budget_stop=stop_for_budget) for _ in stages]
+    with ThreadPoolExecutor(max_workers=len(stages), thread_name_prefix="stage") as pool:
         try:
-            fn()
-        except BaseException as exc:  # noqa: BLE001 — re-raised after the join below
-            errors[idx] = exc
+            futures = [
+                pool.submit(batch.run, fn)
+                for batch, (_, fn) in zip(batches, stages)
+            ]
+            wait(futures)
+        except BaseException as interruption:
+            for batch in batches:
+                batch.cancel(interruption)
+            raise
 
-    threads = [
-        threading.Thread(
-            target=_runner, args=(i, fn), name=f"stage-{name}", daemon=True,
-        )
-        for i, (name, fn) in enumerate(stages)
-    ]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-
+    # A sibling woken by cancellation may be earlier in submission order.
+    if budget_stop is not None:
+        raise budget_stop
     first: BaseException | None = None
-    for (name, _fn), exc in zip(stages, errors):
+    for (name, _fn), future in zip(stages, futures):
+        exc = future.exception()
         if exc is None:
             continue
         if first is None:
@@ -2759,6 +2800,11 @@ def _merge_results(
     for finding in results:
         fid = finding.get("finding_id")
         cc = cc_by_id.get(fid)
+        # Prep rows cannot supply settlement for a later host dispatch.
+        for field in ("proxy_settlement", "cost_is_lower_bound"):
+            finding.pop(field, None)
+            if cc is not None and field in cc:
+                finding[field] = cc[field]
         if cc is None or "error" in cc:
             if cc is None:
                 # Never dispatched (cap / dedup / chokepoint

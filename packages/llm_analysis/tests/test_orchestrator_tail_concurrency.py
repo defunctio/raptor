@@ -23,6 +23,7 @@ LLM-call gate. These tests pin:
 from __future__ import annotations
 
 import inspect
+import socket
 import threading
 import time
 
@@ -49,6 +50,94 @@ def _isolated_defense_telemetry(monkeypatch):
 
 
 class TestRunConcurrentStages:
+    def test_interrupt_drains_active_reviews_and_skips_queued_work(self, monkeypatch):
+        from core.sandbox.agent_vm.cancellation import current_batch
+
+        tracker = CostTracker(0)
+        ready = threading.Barrier(3, timeout=10)
+        started = []
+        finished = []
+        interrupt = KeyboardInterrupt()
+
+        def interrupt_wait(futures):
+            assert len(futures) == 2
+            ready.wait()
+            raise interrupt
+
+        monkeypatch.setattr(orchestrator_mod, "wait", interrupt_wait, raising=False)
+
+        def stage(name):
+            def review(*args):
+                started.append(name)
+                batch = current_batch()
+                assert batch is not None
+                host, peer = socket.socketpair()
+                with host, peer, batch.watch(host):
+                    host.settimeout(5)
+                    ready.wait()
+                    assert host.recv(1) == b""
+                    finished.append(name)
+                    return DispatchResult({"error": "cancelled"}, cost=0.25, tokens=4)
+
+            dispatch_task(
+                _EchoTask(name), [{"finding_id": str(i)} for i in range(3)],
+                review, {}, {}, tracker, max_parallel=1,
+            )
+
+        with pytest.raises(KeyboardInterrupt) as caught:
+            _run_concurrent_stages([
+                ("a", lambda: stage("a")), ("b", lambda: stage("b")),
+            ])
+        assert caught.value is interrupt
+        assert sorted(started) == sorted(finished) == ["a", "b"]
+        assert tracker.total_cost == 0.50
+        assert tracker.get_summary()["total_tokens"] == 8
+        assert current_batch() is None
+
+    def test_cancelled_stage_does_not_dispatch_after_gate_opens(self):
+        from concurrent.futures import CancelledError
+
+        from core.sandbox.agent_vm.cancellation import ReviewBatch
+
+        batch = ReviewBatch()
+
+        class Gate:
+            def __enter__(self):
+                batch.cancel(KeyboardInterrupt())
+
+            def __exit__(self, *args):
+                pass
+
+        gated = _gate_dispatch_fn(lambda: pytest.fail("review started after interruption"), Gate())
+        with pytest.raises(CancelledError):
+            batch.run(gated)
+
+    def test_terminal_budget_stop_cancels_sibling_before_releasing_gate(self):
+        from core.llm.budget_errors import LLMBudgetExceededError
+
+        entered = threading.Event()
+        waiting = threading.Event()
+        stop = LLMBudgetExceededError("run limit")
+        calls = []
+
+        def review(name):
+            calls.append(name)
+            entered.set()
+            assert waiting.wait(5)
+            raise stop
+
+        gated = _gate_dispatch_fn(review, threading.BoundedSemaphore(1))
+
+        def sibling():
+            assert entered.wait(5)
+            waiting.set()
+            gated("queued")
+
+        with pytest.raises(LLMBudgetExceededError) as caught:
+            _run_concurrent_stages([("first", lambda: gated("first")), ("second", sibling)])
+        assert caught.value is stop
+        assert calls == ["first"]
+
     def test_stages_overlap(self):
         """All stages are in flight simultaneously: each blocks on a
         3-party barrier that only releases when all have started — a

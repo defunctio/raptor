@@ -252,8 +252,23 @@ def test_cheap_says_needs_analysis_no_short_circuit_even_when_trusted(llm):
     assert client.short_circuits == 0
 
 
+def test_cheap_call_terminal_refusal_prevents_full_dispatch(llm, monkeypatch):
+    from core.llm.budget_errors import LLMBudgetExceededError
+
+    client, _ = llm
+    stop = LLMBudgetExceededError("run limit")
+
+    def refuse(**kwargs):
+        raise stop
+
+    monkeypatch.setattr(client, "generate_structured", refuse)
+    with pytest.raises(LLMBudgetExceededError) as caught:
+        prefilter_for_finding(client, _finding())
+    assert caught.value is stop
+
+
 def test_cheap_call_failure_falls_through_silently(llm):
-    """A cheap-tier LLM exception (rate limit, schema error, anything)
+    """A nonterminal cheap-tier LLM exception (rate limit or schema error)
     must not abort the analysis. Returns ``None`` so the orchestrator
     runs the full ANALYSE path as it would today."""
     client, prov = llm

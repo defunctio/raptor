@@ -101,9 +101,9 @@ class TestPreseedTrioConcurrency:
             "packages.ghidra.context_inject.prepare_ghidra_context",
             side_effect=_lane("gh"),
         ), patch(
-            "core.llm.cc_adapter.resolve_claude_cli", return_value=None,
+            "core.sandbox.check_agent_vm_available", return_value=None,
         ):
-            # No external LLM + no claude CLI → orchestrate returns None
+            # No external LLM + no agent VM → orchestrate returns None
             # right after the pre-dispatch stages; the pre-seeds have
             # already run by then.
             result = orchestrate(
@@ -135,7 +135,7 @@ class TestPreseedTrioConcurrency:
             "packages.ghidra.context_inject.prepare_ghidra_context",
             side_effect=lambda *a, **kw: ran.append("gh"),
         ), patch(
-            "core.llm.cc_adapter.resolve_claude_cli", return_value=None,
+            "core.sandbox.check_agent_vm_available", return_value=None,
         ):
             result = orchestrate(
                 prep_report_path=report_path,
@@ -180,7 +180,7 @@ class TestCanaryProbeConcurrency:
                 error=f"probe failed for {model.model_name}",
             )
 
-        with patch("core.llm.client.LLMClient"), patch(
+        with patch("packages.llm_analysis.LLMClient"), patch(
             "core.security.envelope_probe.probe_envelope_compatibility",
             side_effect=_fake_probe,
         ):

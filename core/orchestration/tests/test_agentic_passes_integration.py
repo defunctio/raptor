@@ -168,10 +168,10 @@ class PrepassIntegrationTests(unittest.TestCase):
             with env_patch, \
                  mock_module_attribute(_mock_owner('core.orchestration.skill_dispatch'), 'subprocess', 'run',
                        side_effect=sub_disp), \
-                 patch("core.orchestration.skill_dispatch.run_untrusted_networked",
+                 patch("core.sandbox.run_agent_vm",
                        side_effect=sbx_disp), \
-                 patch("core.llm.cc_probe.probe_cc_session_model",
-                       return_value="fake-model"):
+                 patch("core.sandbox.check_agent_vm_available",
+                       return_value=True):
                 result = run_understand_prepass(
                     target=target, agentic_out_dir=agentic_out,
                     claude_bin="/fake/claude",
@@ -241,10 +241,10 @@ class PrepassIntegrationTests(unittest.TestCase):
             with env_patch, \
                  mock_module_attribute(_mock_owner('core.orchestration.skill_dispatch'), 'subprocess', 'run',
                        side_effect=sub_disp), \
-                 patch("core.orchestration.skill_dispatch.run_untrusted_networked",
+                 patch("core.sandbox.run_agent_vm",
                        side_effect=sbx_disp), \
-                 patch("core.llm.cc_probe.probe_cc_session_model",
-                       return_value="fake-model"):
+                 patch("core.sandbox.check_agent_vm_available",
+                       return_value=True):
                 prepass = run_understand_prepass(
                     target=target, agentic_out_dir=agentic_out,
                     claude_bin="/fake/claude",
@@ -307,10 +307,10 @@ class PrepassIntegrationTests(unittest.TestCase):
             with env_patch, \
                  mock_module_attribute(_mock_owner('core.orchestration.skill_dispatch'), 'subprocess', 'run',
                        side_effect=sub_disp), \
-                 patch("core.orchestration.skill_dispatch.run_untrusted_networked",
+                 patch("core.sandbox.run_agent_vm",
                        side_effect=sbx_disp), \
-                 patch("core.llm.cc_probe.probe_cc_session_model",
-                       return_value="fake-model"):
+                 patch("core.sandbox.check_agent_vm_available",
+                       return_value=True):
                 result = run_understand_prepass(
                     target=target, agentic_out_dir=agentic_out,
                     claude_bin="/fake/claude",
@@ -367,10 +367,10 @@ class PostpassIntegrationTests(unittest.TestCase):
             with env_patch, \
                  mock_module_attribute(_mock_owner('core.orchestration.skill_dispatch'), 'subprocess', 'run',
                        side_effect=sub_disp1), \
-                 patch("core.orchestration.skill_dispatch.run_untrusted_networked",
+                 patch("core.sandbox.run_agent_vm",
                        side_effect=sbx_disp1), \
-                 patch("core.llm.cc_probe.probe_cc_session_model",
-                       return_value="fake-model"):
+                 patch("core.sandbox.check_agent_vm_available",
+                       return_value=True):
                 prepass = run_understand_prepass(
                     target=target, agentic_out_dir=agentic_out,
                     claude_bin="/fake/claude",
@@ -389,10 +389,10 @@ class PostpassIntegrationTests(unittest.TestCase):
             with env_patch, \
                  mock_module_attribute(_mock_owner('core.orchestration.skill_dispatch'), 'subprocess', 'run',
                        side_effect=sub_disp2), \
-                 patch("core.orchestration.skill_dispatch.run_untrusted_networked",
+                 patch("core.sandbox.run_agent_vm",
                        side_effect=sbx_disp2), \
-                 patch("core.llm.cc_probe.probe_cc_session_model",
-                       return_value="fake-model"):
+                 patch("core.sandbox.check_agent_vm_available",
+                       return_value=True):
                 postpass = run_validate_postpass(
                     target=target, agentic_out_dir=agentic_out,
                     analysis_report=report, claude_bin="/fake/claude",
@@ -426,6 +426,7 @@ class PostpassIntegrationTests(unittest.TestCase):
                 msg=f"bridge tier-2 didn't find understand sibling from validate; got {found}",
             )
 
+    @patch("core.sandbox.check_agent_vm_available", new=lambda: True)
     def test_postpass_skips_cleanly_when_no_qualifying_findings(self):
         # Post-pass over a report with zero qualifying findings should not
         # create a validate run dir — there's no work to lifecycle-manage.

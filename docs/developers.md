@@ -169,8 +169,9 @@ detail):
 - **`codeql`** — CodeQL database creation, suite execution, and
   dataflow validation (SMT path feasibility plus LLM review).
 - **`llm_analysis`** — LLM exploitability analysis of findings; the
-  orchestrator dispatches `claude -p` sub-agents and correlates
-  multi-model verdicts.
+  orchestrator dispatches tool-enabled `claude -p` jobs through
+  `core.llm.cc_agent.run_cc_agent` and correlates multi-model verdicts.
+  See [Agent VMs](agent-vm.md) for the offline guest acceptance tests.
 - **`exploitability_validation`** — the staged `/validate` pipeline
   proving findings real, reachable, and exploitable.
 - **`fuzzing`** — AFL++ campaign orchestration, corpus management,

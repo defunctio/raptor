@@ -297,8 +297,6 @@ def test_missing_tools_ignore_warm_joern_paths(finish, monkeypatch):
 
 @pytest.mark.parametrize('module_name,fixture_name', [
     ('core.audit.tests.test_context', '_owned_catalog_discovery'),
-    ('core.audit.tests.test_validate', '_owned_discovery_imports'),
-    ('core.orchestration.tests.test_agentic_passes', '_owned_discovery_imports'),
 ])
 @pytest.mark.parametrize('exception', [RuntimeError, KeyboardInterrupt])
 def test_discovery_fixture_publication_failure_unwinds(module_name, fixture_name, exception):

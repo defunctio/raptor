@@ -9,12 +9,12 @@ signal-sorted truncation, no ``OSError`` launch handling, and — the
 security-relevant one — no cc-trust ``block_cc_dispatch`` gate). This
 module is the single implementation of the MECHANICS:
 
-- the gate chain: cc-trust block → rule-of-two → claude on PATH →
+- the gate chain: cc-trust block → rule-of-two → VM availability →
   caller preflight;
 - lifecycle start/complete/fail via ``libexec/raptor-run-lifecycle``
   (with ``get_safe_env()`` so an untrusted target's ambient env never
   reaches the helpers);
-- the sandboxed ``run_untrusted_networked`` dispatch with
+- single-use VM dispatch with
   ``TimeoutExpired``/``OSError`` handling and the
   KeyboardInterrupt-aware "settled" pattern so an interrupted run dir
   never lingers in "running" state;
@@ -27,213 +27,22 @@ what the prompt says, and what happens with the artefacts afterwards
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import math
 import os
 import subprocess
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.llm.cc_proxy_hosts import (
-    proxy_hosts_for_cc_dispatch as _proxy_hosts_for_cc_dispatch,
-)
-from core.llm.cc_proxy_hosts import (
-    readable_paths_for_cc_dispatch as _readable_paths_for_cc_dispatch,
-)
-from core.sandbox import run_untrusted_networked
+from core.llm.cc_agent import GUEST_AGENT, GUEST_RAPTOR, run_cc_agent
 from core.sandbox.errors import SandboxSetupError as _SandboxSetupError
-from core.source.streams import preserving_stream_error
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
 logger = logging.getLogger(__name__)
-
-# Credential posture for the CC skill-pass child. "env" (default) is
-# the current behaviour — backend credentials overlay into the child
-# env (with AWS minting for sandboxed Bedrock children). "proxy" flips
-# the child to the credential-proxy posture: ZERO provider credentials
-# in env; the child authenticates to the local LLM dispatcher with a
-# scoped minted token (budget = this pass's budget, TTL sized to the
-# pass timeout, models pinned from the install's model env) and the
-# dispatcher — which holds the credentials and SigV4-signs — fronts
-# the provider. Documented in docs/environment.md.
-_CC_CREDENTIAL_MODE_ENV = "RAPTOR_CC_CREDENTIAL_MODE"
-
-# In-netns loopback port the sandbox bridges to the dispatcher UDS for
-# proxy-mode children. The child's ANTHROPIC_BASE_URL is baked with
-# this number before spawn; the sandbox shifts its own forwarder off
-# it on the (rare) collision.
-_CC_PROXY_BRIDGE_PORT = 61781
-
-
-def _cc_credential_mode() -> str:
-    raw = (os.environ.get(_CC_CREDENTIAL_MODE_ENV) or "env").strip().lower()
-    if raw in ("env", "proxy"):
-        return raw
-    logger.warning(
-        "%s=%r is not 'env' or 'proxy' — using 'env'",
-        _CC_CREDENTIAL_MODE_ENV, raw,
-    )
-    return "env"
-
-
-@dataclass
-class _CCProxyCredentials:
-    """Everything one proxy-mode CC dispatch needs, minted per-pass."""
-    token: str
-    token_id: str
-    base_url: str
-    bridges: dict          # {in-netns port: dispatcher UDS path}
-    budget_usd: float
-
-
-def _setup_cc_proxy_credentials(
-    budget_usd: str, timeout_s: int, caller_label: str,
-) -> _CCProxyCredentials:
-    """Mint a scoped child token and derive the child's dispatcher route.
-
-    Fail-fast contract: any missing precondition raises RuntimeError
-    with an operator-actionable message — a proxy-mode child without a
-    working dispatcher route must never fall back to env credentials
-    (that would silently defeat the posture the operator asked for).
-    """
-    socket_path = os.environ.get("RAPTOR_LLM_SOCKET")
-    if not socket_path:
-        msg = (
-            f"{_CC_CREDENTIAL_MODE_ENV}=proxy requires the LLM "
-            "dispatcher route (RAPTOR_LLM_SOCKET) — run through the "
-            "RAPTOR launcher, or unset the mode for env-credential "
-            "dispatch"
-        )
-        raise RuntimeError(msg)
-    from core.sandbox import check_mount_available, check_net_available
-    if not check_net_available():
-        msg = (
-            f"{_CC_CREDENTIAL_MODE_ENV}=proxy requires the netns "
-            "sandbox tier (unshare --user --net unavailable on this "
-            "host) — the dispatcher bridge cannot engage"
-        )
-        raise RuntimeError(msg)
-    if not check_mount_available():
-        msg = (
-            f"{_CC_CREDENTIAL_MODE_ENV}=proxy requires the fork spawn "
-            "backend (mount-ns unavailable on this host) — only that "
-            "backend runs the dispatcher bridge inside the child netns"
-        )
-        raise RuntimeError(msg)
-    try:
-        budget = float(budget_usd)
-    except (TypeError, ValueError):
-        msg = f"invalid pass budget {budget_usd!r} for proxy-mode mint"
-        raise RuntimeError(msg) from None
-    # The bridge terminates INSIDE the sandbox as the host UID, so it
-    # must target the dispatcher's child-plane socket (scoped child
-    # tokens only — no worker tokens, no /_child/* management, no
-    # /_token/renew), never the full-capability worker socket. The
-    # child plane lives next to the worker socket under a fixed name
-    # (LLMDispatcher.child_socket_path); fail fast when absent rather
-    # than falling back to the worker socket — a fallback would
-    # silently hand the sandbox the admin plane.
-    child_socket = Path(socket_path).with_name("llm-child.sock")
-    if not child_socket.exists():
-        raise RuntimeError(
-            f"{_CC_CREDENTIAL_MODE_ENV}=proxy requires the dispatcher's "
-            "child-plane socket (llm-child.sock next to the worker "
-            "socket) — the running dispatcher predates the child plane; "
-            "restart the run through the current launcher"
-        )
-    # Model pins the child will actually request — the CLI resolves
-    # its model from these envs; unpinned installs mint an
-    # any-model token (the USD budget stays the effective cap).
-    models = [
-        m for m in (
-            os.environ.get("ANTHROPIC_MODEL"),
-            os.environ.get("ANTHROPIC_SMALL_FAST_MODEL"),
-            os.environ.get("RAPTOR_CC_MODEL"),
-            os.environ.get("RAPTOR_CC_FALLBACK_MODEL"),
-        ) if m
-    ]
-    if not models:
-        logger.info(
-            "proxy-mode mint: no model pins in env — minting without "
-            "a model allowlist (budget/TTL still enforced)",
-        )
-    from core.llm.dispatcher.client import mint_child_token
-    minted = mint_child_token(
-        budget_usd=budget,
-        models=models or None,
-        # TTL covers the pass timeout plus slack for spawn/teardown.
-        ttl_s=timeout_s + 600,
-        label=caller_label,
-    )
-    # base_url is the gateway ORIGIN; cc_subprocess_env derives the
-    # per-install route family (API vs Bedrock gateway vars) from it.
-    return _CCProxyCredentials(
-        token=minted["token"],
-        token_id=minted["token_id"],
-        base_url=f"http://127.0.0.1:{_CC_PROXY_BRIDGE_PORT}",
-        bridges={_CC_PROXY_BRIDGE_PORT: str(child_socket)},
-        budget_usd=budget,
-    )
-
-
-def _settle_cc_proxy_credentials(
-    creds: _CCProxyCredentials, run_dir: Path | None, log_label: str,
-) -> None:
-    """Post-run spend reconciliation + revocation for one dispatch.
-
-    Best-effort: the dispatch outcome is already decided; this only
-    settles the ledger. Reads the token's dispatcher-booked spend,
-    reconciles max-of-ledgers (the skill pass captures no child exit
-    report, so the child-reported side is 0 and the dispatcher ledger
-    is authoritative), writes the record into the run dir for the
-    operator, and revokes the token so it cannot be replayed.
-    """
-    from core.llm.dispatcher.client import (
-        child_token_spend,
-        reconcile_child_spend,
-        revoke_child_token,
-    )
-    spend: dict = {}
-    try:
-        spend = child_token_spend(creds.token_id)
-    except (RuntimeError, OSError) as e:
-        logger.warning("%s: child-token spend read failed: %s",
-                       log_label, e)
-    try:
-        revoke_child_token(creds.token_id)
-    except (RuntimeError, OSError) as e:
-        logger.warning("%s: child-token revoke failed: %s", log_label, e)
-    reconciled = reconcile_child_spend(
-        spend.get("spent_usd") or 0.0, 0.0,
-    )
-    logger.info(
-        "%s: credential-proxy spend $%.4f of $%.2f budget "
-        "(%s requests, token %s)",
-        log_label, reconciled, creds.budget_usd,
-        spend.get("requests_made", "?"), creds.token_id,
-    )
-    if run_dir is not None:
-        try:
-            from core.json import save_json
-            save_json(run_dir / "cc-proxy-spend.json", {
-                "token_id": creds.token_id,
-                "budget_usd": creds.budget_usd,
-                "dispatcher_spent_usd": spend.get("spent_usd", 0.0),
-                "reconciled_usd": reconciled,
-                "requests_made": spend.get("requests_made", 0),
-                "unpriced_requests": spend.get("unpriced_requests", 0),
-                "last_model": spend.get("last_model"),
-                "status": spend.get("status"),
-            })
-        except OSError as e:
-            logger.warning("%s: cc-proxy-spend.json write failed: %s",
-                           log_label, e)
 
 # core/orchestration/skill_dispatch.py -> repo root (parents[2])
 _RAPTOR_DIR = Path(__file__).resolve().parents[2]
@@ -825,6 +634,56 @@ def build_checklist(target: Path, output_dir: Path) -> bool:
     return True
 
 
+def _verified_validation_inventory(target: Path, parent: Path, output: Path) -> dict | None:
+    """Only reissue fresh, authenticated host data for the same target."""
+    from core.inventory import CHECKLIST_DIR_NAME, CHECKLIST_INDEX_NAME, read_checklist
+    from core.inventory.checklist_frame_mac import FRAME_VERIFIED
+    from packages.exploitability_validation.orchestrator import ValidationOrchestrator
+
+    # Use the validation reader's containment and age limits. Do not
+    # dereference a project link to seed a new standalone run.
+    slot = parent / "checklist.json"
+    shards = parent / CHECKLIST_DIR_NAME
+    if not parent.is_relative_to(output.parent) or slot.is_symlink() or shards.is_symlink():
+        return None
+    source = shards / CHECKLIST_INDEX_NAME if shards.is_dir() else slot
+    if source.is_symlink() or not source.is_file():
+        return None
+    if time.time() - source.stat().st_mtime > ValidationOrchestrator._PARENT_CHECKLIST_TTL_SECONDS:
+        return None
+    frames: list[str] = []
+    data = read_checklist(parent, frame_sink=frames.append)
+    if (frames != [FRAME_VERIFIED] or data.get("target_path") != str(target)
+            or not isinstance(data.get("files"), list)):
+        return None
+    return data
+
+
+def _prepare_validation_inventory(target: Path, parent: Path, output: Path) -> None:
+    """Provision a standalone inventory before untrusted guest work begins.
+
+    The guest can rebuild its local copy, but its signing key is disposable.
+    Never re-sign a guest document or promote an unverified parent frame.
+    Project slots (including dangling links) belong to the lifecycle owner.
+    """
+    from core.inventory import CHECKLIST_DIR_NAME, save_checklist
+
+    slots = ("checklist.json", CHECKLIST_DIR_NAME, "checklist.lock")
+    if any(os.path.lexists(output / name) for name in slots):
+        return
+    try:
+        data = _verified_validation_inventory(target, parent, output)
+        if data is not None:
+            save_checklist(output, data)
+            return
+    except (OSError, ValueError, RuntimeError):
+        logger.warning("Could not reuse the parent validation inventory")
+    # Use the same bounded mechanical builder as the understand pre-pass.
+    # A local build failure must not make a guest-created slot authoritative.
+    if not build_checklist(target, output):
+        logger.warning("Host validation inventory unavailable. Guest inventory will remain private.")
+
+
 # ---------------------------------------------------------------------------
 # Signal-sorted truncation.
 # ---------------------------------------------------------------------------
@@ -965,7 +824,7 @@ def run_skill_dispatch(
        every ``--trust-repo`` entry point sets before dispatch;
     2. rule-of-two: human terminal or effective sandbox (per
        ``require_human_or_sandbox_for_agentic_pass(command)``);
-    3. ``claude`` binary on PATH (or explicit ``claude_bin``);
+    3. the guest image and hypervisor are available;
     4. caller ``preflight()`` — cheap caller-side checks (report
        exists, selection non-empty); return a skip reason or None.
 
@@ -977,8 +836,8 @@ def run_skill_dispatch(
 
     ``context_dirs`` are prior-phase artefact dirs the CC child must
     read (e.g. the parent pipeline's out_dir): they are appended to the
-    sandbox ``add_dirs`` and ``readable_paths``. ``target`` and the run
-    dir are always included.
+    guest snapshot and ``--add-dir`` list. The guest always uses its own
+    CLI. The legacy ``claude_bin`` parameter cannot select a host binary.
 
     ``parent_run_dir`` is the parent phase's lifecycle run dir: its
     project pin is threaded into this pass's lifecycle start so the
@@ -1009,7 +868,7 @@ def run_skill_dispatch(
     # `claude -p` spawn that does not pass run_cc_streaming, so it
     # honours the switch itself, joining the gate chain with the same
     # skip shape as the other gates.
-    from core.llm.cc_adapter import cc_transport_disabled, resolve_claude_cli
+    from core.llm.cc_adapter import cc_transport_disabled
     if cc_transport_disabled():
         return SkillDispatchResult(
             ran=False,
@@ -1031,31 +890,15 @@ def run_skill_dispatch(
     if pending is not None:
         return SkillDispatchResult(ran=False, skipped_reason=pending)
 
-    # Realpath at the resolution seam: symlinked installs otherwise
-    # fail the mount-ns visibility check and silently downgrade the
-    # dispatch to Landlock-only (see resolve_claude_cli).
-    claude_bin = resolve_claude_cli(claude_bin)
-    if not claude_bin:
-        return SkillDispatchResult(ran=False, skipped_reason="claude not on PATH")
+    from core.sandbox import check_agent_vm_available
+    if not check_agent_vm_available():
+        return SkillDispatchResult(
+            ran=False, skipped_reason="Agent VM unavailable (see docs/agent-vm.md)")
 
     if preflight is not None:
         reason = preflight()
         if reason is not None:
             return SkillDispatchResult(ran=False, skipped_reason=reason)
-
-    # Present-but-unusable claude (installed, NOT logged in) must skip
-    # like "not on PATH" — otherwise start_lifecycle creates a run dir,
-    # the dispatch spawns `claude -p` which exits with "Not logged in",
-    # and the run surfaces a noisy failure. The cc-probe (cache-first;
-    # a real call only on cold cache) returns None when the transport
-    # is not trustworthy, including the unauthenticated case.
-    from core.llm.cc_probe import probe_cc_session_model
-    if probe_cc_session_model(claude_bin) is None:
-        return SkillDispatchResult(
-            ran=False,
-            skipped_reason="claude CLI present but not usable "
-            "(not logged in, or transport probe failed) — "
-            "run `claude /login`")
 
     target = Path(target).resolve()
     context_dirs = [Path(d).resolve() for d in context_dirs]
@@ -1103,7 +946,6 @@ def run_skill_dispatch(
     # doesn't catch), the finally clause still marks the lifecycle
     # failed so the run dir doesn't linger in "running" state forever.
     lifecycle_settled = False
-    cc_proxy_creds: _CCProxyCredentials | None = None
     try:
         if stage is not None:
             try:
@@ -1120,259 +962,78 @@ def run_skill_dispatch(
                     ran=False, skipped_reason=e.reason, run_dir=run_dir,
                     duration_s=time.monotonic() - t0)
 
+        if command == "validate" and parent_run_dir is not None:
+            parent = parent_run_dir.resolve()
+            if parent in context_dirs:
+                _prepare_validation_inventory(target, parent, run_dir)
         prompt = build_prompt(run_dir)
 
-        # Credential posture (see _CC_CREDENTIAL_MODE_ENV). Proxy-mode
-        # setup failures FAIL the pass with a clear reason — never a
-        # silent fallback to env credentials.
-        credential_mode = _cc_credential_mode()
-        if credential_mode == "proxy":
-            try:
-                cc_proxy_creds = _setup_cc_proxy_credentials(
-                    budget_usd, timeout_s, caller_label,
-                )
-            except (RuntimeError, OSError) as e:
-                lifecycle_settled = True
-                fail_lifecycle(run_dir, f"credential-proxy setup: {e}")
-                logger.warning("%s: credential-proxy setup failed: %s",
-                               log_label, e)
-                return SkillDispatchResult(
-                    ran=False,
-                    skipped_reason=f"credential-proxy setup failed: {e}",
-                    run_dir=run_dir, duration_s=time.monotonic() - t0)
-
-        from core.llm.cc_adapter import (
-            CCDispatchConfig,
-            build_cc_command,
-            cc_subprocess_env,
-            system_prompt_file_for,
-        )
+        from core.llm.cc_adapter import CCDispatchConfig
         dispatch_config = CCDispatchConfig(
-            claude_bin=claude_bin,
-            tools=tools,
-            add_dirs=(str(_RAPTOR_DIR), str(target),
-                      *(str(d) for d in context_dirs), str(run_dir)),
-            budget_usd=budget_usd,
-            timeout_s=timeout_s,
-            capture_json_envelope=False,
+            claude_bin=GUEST_AGENT, tools=tools,
+            add_dirs=(GUEST_RAPTOR, str(target), *(str(d) for d in context_dirs), str(run_dir)),
+            budget_usd=budget_usd, timeout_s=timeout_s, capture_json_envelope=False,
         )
-        # env: proxy mode hands the child a credential-FREE env whose
-        # only auth is the scoped dispatcher token; env mode keeps the
-        # backend overlay (CLAUDE_CODE_*/ANTHROPIC_*/AWS_*) so a
-        # Bedrock/Vertex-backed CLI child can authenticate itself. The
-        # sandbox's proxy env still overrides HTTPS_PROXY either way.
-        if cc_proxy_creds is not None:
-            child_env = cc_subprocess_env(
-                credential_mode="proxy",
-                proxy_base_url=cc_proxy_creds.base_url,
-                proxy_auth_token=cc_proxy_creds.token,
-            )
-        else:
-            child_env = cc_subprocess_env(mint_aws_credentials=True)
-        # Prompt transport differs by credential posture. Proxy mode
-        # MUST use ``stdin=<file>``: only the fork spawn backend runs
-        # the dispatcher bridge inside the child's netns, and that
-        # backend cannot plumb ``input=`` — passing it silently routes
-        # the dispatch down the unshare-CLI fallback whose empty netns
-        # has no forwarder (the child would have no network at all).
-        # The prompt can embed operator context and excerpts of the
-        # scanned source, so it must not persist on disk: it goes into
-        # an anonymous 0600 temporary file. The spawn backend dup2s
-        # its descriptor onto stdin; setup and dispatch share ownership
-        # so write, flush and rewind failures also close the file.
-        stdin_kwargs: dict
-        with contextlib.ExitStack() as prompt_files:
-            if cc_proxy_creds is not None:
-                prompt_fh = prompt_files.enter_context(
-                    preserving_stream_error(contextlib.closing(
-                        tempfile.TemporaryFile(mode="w+b", prefix="cc-prompt-")
-                    ))
-                )
-                prompt_fh.write(prompt.encode("utf-8"))
-                prompt_fh.flush()
-                prompt_fh.seek(0)
-                stdin_kwargs = {"stdin": prompt_fh}
-            else:
-                stdin_kwargs = {"input": prompt}
-            try:
-                # Sandboxed Claude Code dispatch with restrict_reads=True.
-                # See cc_dispatch.py for rationale; this site adds
-                # str(_RAPTOR_DIR) on top of the calibrated/default
-                # readable_paths so the LLM-directed Bash tool can invoke
-                # libexec helpers (which live under RAPTOR_DIR), plus the
-                # caller's context_dirs holding prior phases' artefacts.
-                # target + run_dir are auto-allowlisted via the
-                # target=/output= positional args; $HOME secrets stay
-                # denied.
-                #
-                # System prompt (when the config carries one) rides a 0600
-                # tempfile + --system-prompt-file — never in the child's
-                # world-readable /proc/<pid>/cmdline (see
-                # build_cc_command's hygiene contract). Spawn AND wait stay
-                # inside the CM; the file path joins readable_paths because
-                # TMPDIR is outside the sandbox's read allowlist.
-                with system_prompt_file_for(dispatch_config) as _sys_prompt_path:
-                    # Refuse-only trust re-bracket, immediately before
-                    # the spawn: the cc-trust verdict above was
-                    # released against the target SPELLING, and the
-                    # lifecycle/prompt/credential work since then is a
-                    # window in which that spelling could be swapped
-                    # at a fresh inode. recheck() compares the
-                    # spelling's CURRENT identity against the inode
-                    # the verdict's evidence came from (the held
-                    # observation fd) and can only refuse, never
-                    # grant. The fd itself never crosses into the
-                    # sandbox — the mount namespace re-walks the
-                    # spelling to build its binds — so this is the
-                    # narrowest window this process can provide. The
-                    # handle is closed in the function's finally.
-                    if held.recheck():
-                        lifecycle_settled = True
-                        reason = ("target changed during the Claude "
-                                  "Code config trust check (swapped "
-                                  "after the verdict, before dispatch)"
-                                  " — refusing to dispatch")
-                        fail_lifecycle(run_dir, reason)
-                        logger.warning("%s: %s", log_label, reason)
-                        return SkillDispatchResult(
-                            ran=False, skipped_reason=reason,
-                            run_dir=run_dir,
-                            duration_s=time.monotonic() - t0)
-                    proc = run_untrusted_networked(
-                        build_cc_command(
-                            dispatch_config,
-                            system_prompt_file=_sys_prompt_path,
-                        ),
-                        text=True,
-                        # The sandbox runner's capture defaults to FALSE:
-                        # without this kwarg the CompletedProcess carries
-                        # stdout=None/stderr=None and every failure-path
-                        # consumer below (_child_failure_tail,
-                        # _persist_child_tail, the timeout partial
-                        # capture) persisted EMPTY tails — a multi-minute
-                        # billed child exited nonzero and the run dir held
-                        # nothing diagnosable. The CC child in -p mode
-                        # emits its result/error narrative at exit (no
-                        # live progress stream is lost), and the fork
-                        # spawn backend drains the pipes under its own
-                        # per-stream byte cap, so capture is bounded.
-                        capture_output=True,
-                        # The captured streams can quote hostile-target
-                        # bytes; the subprocess-backed lanes otherwise
-                        # decode strict and a single bad byte raises
-                        # UnicodeDecodeError in the parent — losing the
-                        # very narrative capture exists to keep. (The
-                        # fork spawn backend already decodes with
-                        # replacement; this aligns the other lanes.)
-                        errors="replace",
-                        **stdin_kwargs,
-                        timeout=timeout_s,
-                        target=str(target), output=str(run_dir),
-                        # Explicit cwd: the claude CLI treats its working
-                        # directory as a project root (CLAUDE.md, .claude
-                        # settings, workspace-trust posture). Inheriting the
-                        # parent's cwd handed the child whatever project the
-                        # OPERATOR happened to be sitting in — an untrusted
-                        # workspace whose permission rules the CLI loudly
-                        # ignores. The run dir is RAPTOR-owned, carries no
-                        # project config, and is already writable via
-                        # output=; tool grants come from --allowed-tools.
-                        cwd=str(run_dir),
-                        # env-mode children get mint_aws_credentials=True:
-                        # sandboxed — Landlock denies ~/.aws and the egress
-                        # allowlist has no IMDS route, so on IAM-role Bedrock
-                        # hosts their own AWS credential chain is dead ("Could
-                        # not load credentials from any providers", rc=1); the
-                        # parent resolves the chain and attaches frozen session
-                        # credentials at its trust boundary. Proxy-mode
-                        # children carry no credentials at all (see above).
-                        env=child_env,
-                        # Trust-marker propagation: this child is RAPTOR's own
-                        # claude binary running a skill pass on the same
-                        # operator-approved run (gated above by cc-trust +
-                        # rule-of-two). Its job is to drive libexec/ helpers
-                        # (raptor-validation-helper, raptor-run-lifecycle)
-                        # whose preamble refuses callers without CLAUDECODE /
-                        # _RAPTOR_TRUSTED — the default marker strip left the
-                        # validate post-pass child looking untrusted (rc=1,
-                        # A4). A parent that holds no marker propagates
-                        # nothing: an untrusted parent stays refused.
-                        keep_trust_markers=True,
-                        readable_paths=(
-                            [str(_RAPTOR_DIR)]
-                            + [str(d) for d in context_dirs]
-                            + _readable_paths_for_cc_dispatch(claude_bin)
-                            + ([str(_sys_prompt_path)]
-                               if _sys_prompt_path is not None else [])
-                        ),
-                        # Proxy mode: loopback-only allowlist (deny-all remote —
-                        # the child talks solely to the bridged dispatcher).
-                        proxy_hosts=_proxy_hosts_for_cc_dispatch(
-                            claude_bin, credential_mode=credential_mode,
-                        ),
-                        # Proxy mode: relay in-netns 127.0.0.1:<port> to the
-                        # dispatcher UDS so the CLI's ANTHROPIC_BASE_URL works
-                        # inside the empty network namespace.
-                        loopback_unix_bridges=(
-                            cc_proxy_creds.bridges if cc_proxy_creds else None
-                        ),
-                        caller_label=caller_label,
-                        # run_dir is a run-dir root by construction (the
-                        # lifecycle starts it above) and that is this
-                        # lane's contract: the skill pass writes the run's
-                        # own artifacts there.
-                        output_run_root_ok=True,
-                    )
-            except subprocess.TimeoutExpired as e:
+        try:
+            if held.recheck():
                 lifecycle_settled = True
-                fail_lifecycle(run_dir, f"timeout after {timeout_s}s")
-                # The exception carries the kill's partial capture — the
-                # only account of what the multi-minute child was doing
-                # when the clock ran out. Persist it like the rc!=0 and
-                # validate-failure legs (previously discarded: the arm
-                # returned without writing, and the operator got a bare
-                # timeout line).
-                _persist_child_tail(
-                    run_dir, _timeout_partial_capture(e),
-                    exit_label=f"timeout after {timeout_s}s",
-                    duration_s=time.monotonic() - t0)
-                logger.warning("%s timed out after %ds", log_label, timeout_s)
-                return SkillDispatchResult(
-                    ran=False, skipped_reason=f"timeout after {timeout_s}s",
-                    run_dir=run_dir, duration_s=time.monotonic() - t0,
-                    child_exit=f"timeout after {timeout_s}s")
-            except OSError as e:
-                lifecycle_settled = True
-                fail_lifecycle(run_dir, f"launch failed: {e}")
-                logger.warning("%s failed to launch: %s", log_label, e)
-                return SkillDispatchResult(
-                    ran=False, skipped_reason=f"launch failed: {e}",
-                    run_dir=run_dir, duration_s=time.monotonic() - t0)
-            except _SandboxSetupError as e:
-                # BaseException by design ("fail loud") — convert to a
-                # clean pass failure here because the callers' never-raise
-                # backstops only catch Exception, and a credential-proxy
-                # bridge that cannot engage must fail THIS pass, not crash
-                # the whole pipeline.
-                lifecycle_settled = True
-                reason = f"{_SANDBOX_SETUP_REASON_PREFIX}{e}"
+                reason = "target changed during the Claude Code config trust check"
                 fail_lifecycle(run_dir, reason)
-                logger.warning("%s sandbox setup failed: %s", log_label, e)
                 return SkillDispatchResult(
-                    ran=False, skipped_reason=reason,
-                    run_dir=run_dir, duration_s=time.monotonic() - t0)
+                    ran=False, skipped_reason=reason, run_dir=run_dir,
+                    duration_s=time.monotonic() - t0)
+            proc = run_cc_agent(
+                dispatch_config, prompt=prompt, target=target, output=run_dir,
+                context_dirs=context_dirs, caller_label=caller_label, recheck=held.recheck,
+            )
+        except subprocess.TimeoutExpired as e:
+            lifecycle_settled = True
+            fail_lifecycle(run_dir, f"timeout after {timeout_s}s")
+            # The exception carries the kill's partial capture — the
+            # only account of what the multi-minute child was doing
+            # when the clock ran out. Persist it like the rc!=0 and
+            # validate-failure legs (previously discarded: the arm
+            # returned without writing, and the operator got a bare
+            # timeout line).
+            _persist_child_tail(
+                run_dir, _timeout_partial_capture(e),
+                exit_label=f"timeout after {timeout_s}s",
+                duration_s=time.monotonic() - t0)
+            logger.warning("%s timed out after %ds", log_label, timeout_s)
+            return SkillDispatchResult(
+                ran=False, skipped_reason=f"timeout after {timeout_s}s",
+                run_dir=run_dir, duration_s=time.monotonic() - t0,
+                child_exit=f"timeout after {timeout_s}s")
+        except OSError as e:
+            lifecycle_settled = True
+            fail_lifecycle(run_dir, f"launch failed: {e}")
+            logger.warning("%s failed to launch: %s", log_label, e)
+            return SkillDispatchResult(
+                ran=False, skipped_reason=f"launch failed: {e}",
+                run_dir=run_dir, duration_s=time.monotonic() - t0)
+        except _SandboxSetupError as e:
+            # BaseException by design ("fail loud") — convert to a
+            # clean pass failure here because the callers' never-raise
+            # backstops only catch Exception, and a credential-proxy
+            # bridge that cannot engage must fail THIS pass, not crash
+            # the whole pipeline.
+            lifecycle_settled = True
+            reason = f"{_SANDBOX_SETUP_REASON_PREFIX}{e}"
+            fail_lifecycle(run_dir, reason)
+            logger.warning("%s sandbox setup failed: %s", log_label, e)
+            return SkillDispatchResult(
+                ran=False, skipped_reason=reason,
+                run_dir=run_dir, duration_s=time.monotonic() - t0)
 
         if proc.returncode != 0:
             lifecycle_settled = True
-            # Safety net for the cc-probe gate above: auth can expire
-            # between the probe and the dispatch, so detect the CLI's
-            # own "Not logged in" on a non-zero exit and skip cleanly.
+            # Only the guest can report its actual authentication state.
             _child_out = ((proc.stdout or "") + (proc.stderr or "")).lower()
             if ("not logged in" in _child_out
                     or "please run /login" in _child_out
                     or "please run `claude /login`" in _child_out):
-                reason = ("claude CLI present but not logged in — run "
-                          "`claude /login` (skill pass skipped)")
+                reason = ("claude CLI present but not logged in — check "
+                          "the agent VM credential mode (skill pass skipped)")
                 fail_lifecycle(run_dir, reason)
                 logger.warning("%s skipped: %s", log_label, reason)
                 return SkillDispatchResult(
@@ -1423,19 +1084,6 @@ def run_skill_dispatch(
         # (idempotent; the last meaningful read was the pre-spawn
         # recheck above).
         held.close()
-        # Settle the credential-proxy ledger (spend read + reconcile +
-        # revoke) whether the dispatch succeeded, failed, or was
-        # interrupted — a minted token must never outlive its pass.
-        if cc_proxy_creds is not None:
-            try:
-                _settle_cc_proxy_credentials(
-                    cc_proxy_creds, run_dir, log_label,
-                )
-            except Exception:  # settlement is best-effort
-                logger.warning(
-                    "%s: credential-proxy settlement failed", log_label,
-                    exc_info=True,
-                )
         # KeyboardInterrupt / SystemExit / any other BaseException
         # bypasses the except-Exception clause above. Make sure the run
         # dir is marked failed so downstream consumers (the bridge)

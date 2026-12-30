@@ -733,23 +733,45 @@ class TestNetworkProbeCacheInvalidation:
 
 
 class TestBuildDetectorMigration:
-    """build_detector.py:1080 (the codeql build-detect Claude
-    invocation) MUST route through proxy_hosts_for_cc_dispatch.
-    If a contributor reverts to a hardcoded host list, this test
-    catches it."""
+    """Host calibration can neither launch a local CLI nor widen a VM lane."""
 
-    def test_build_detector_imports_proxy_hosts_for_cc_dispatch(self):
-        import inspect
+    def test_guest_skips_calibration(self, isolated_env, no_override_config, monkeypatch):
+        def forbidden(*args):
+            pytest.fail("VM policy queried a host binary")
 
-        from core.build import build_detector
-        src = inspect.getsource(build_detector)
-        assert "proxy_hosts_for_cc_dispatch" in src, (
-            "core/build/build_detector.py must route the "
-            "claude-build-detect proxy_hosts through "
-            "core.llm.cc_proxy_hosts so calibrate-aware policy "
-            "applies (Bedrock/Vertex/Foundry support, override "
-            "config, etc.)"
-        )
+        monkeypatch.setattr(mod, "_calibrated_proxy_hosts", forbidden)
+        assert _hostname_in(proxy_hosts_for_cc_dispatch(guest=True), "api.anthropic.com")
+        monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+        monkeypatch.setenv("AWS_REGION", "us-east-1")
+        assert _hostname_in(proxy_hosts_for_cc_dispatch(guest=True),
+                            "bedrock-runtime.us-east-1.amazonaws.com")
+
+    def test_build_detector_uses_shared_vm_policy(
+        self, isolated_env, no_override_config, tmp_path, monkeypatch, cc_spawn_machinery_enabled,
+    ):
+        from unittest.mock import Mock
+
+        from core.build.build_detector import BuildDetector
+        from core.llm.cc_agent import GUEST_AGENT
+
+        monkeypatch.delenv("RAPTOR_NO_CLAUDE", raising=False)
+        monkeypatch.setenv("RAPTOR_CC_CREDENTIAL_MODE", "env")
+        monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+        monkeypatch.setenv("AWS_REGION", "us-west-2")
+        monkeypatch.setattr("core.sandbox.check_agent_vm_available", lambda: True)
+        monkeypatch.setattr("core.llm.cc_adapter.cc_subprocess_env", lambda **kwargs: {})
+        monkeypatch.setattr(mod, "_calibrated_proxy_hosts", lambda *a: pytest.fail("host calibration"))
+        launch = Mock(return_value=Mock(returncode=0, stdout=""))
+        monkeypatch.setattr("core.sandbox.run_agent_vm", launch)
+        BuildDetector(tmp_path)._cc_suggest_flags([{"file": "a.c", "error": "fixture"}], "cpp")
+
+        launch.assert_called_once()
+        cmd, = launch.call_args.args
+        policy = launch.call_args.kwargs
+        assert cmd[0] == GUEST_AGENT
+        assert cmd[cmd.index("--tools") + 1] == "Read,Grep,Glob"
+        assert policy["output"] is None and policy["dispatcher"] is None
+        assert _hostname_in(policy["proxy_hosts"], "bedrock-runtime.us-west-2.amazonaws.com")
 
     def test_build_detector_no_longer_hardcodes_anthropic_host(self):
         import inspect

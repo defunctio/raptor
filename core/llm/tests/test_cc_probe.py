@@ -126,6 +126,7 @@ class TestProbe:
         probe_cc_session_model("/usr/bin/true", use_cache=False)
         cmd = calls[0][0]
         assert cmd[cmd.index("--settings") + 1] == '{"verbose": false}'
+        assert cmd[cmd.index("--tools") + 1] == ""
 
     def test_nonzero_exit_returns_none(self, monkeypatch):
         self._fake_run(monkeypatch, returncode=1)

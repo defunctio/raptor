@@ -117,11 +117,17 @@ dispatch path is added.
 
 ### Process and credential isolation
 
-Headless sub-agents which work on hostile source are launched through RAPTOR's
-untrusted sandbox path. On supported Linux hosts this combines namespaces,
-Landlock and seccomp. macOS uses a Seatbelt profile. Read restrictions remain
-enabled when Linux falls back to Landlock-only mode, because the mount namespace
-is no longer hiding the rest of the filesystem.
+RAPTOR's Python launchers run tool-enabled Claude Code delegations in
+[fresh Linux VMs](agent-vm.md) on both Linux and macOS. Each VM receives
+read-only copies of declared inputs and has no host mounts or network card.
+A host relay connects it to the dispatcher child socket or a provider proxy.
+Only skill passes may publish new reports, which the host checks before
+writing. Host sandbox settings cannot authorise a host-side agent launch.
+
+These controls apply to the shared skill runner, per-finding reviewer and
+build flag adviser. Interactive Claude Code manages its own Task calls.
+The following worker credential rules describe the host side of the VM
+boundary. Guest credential selection is narrower.
 
 `raptor.py` starts an LLM dispatcher and its analysis workers reach it over a
 Unix socket. The dispatcher takes the credentials it can route (Anthropic,
@@ -151,6 +157,12 @@ credential files.
 
 An analysis script that is run directly, such as `raptor_agentic.py`, has no
 such parent process and holds the credentials itself.
+
+The VM launcher defaults to scoped-token mode when a dispatcher route is
+configured. To require this mode even if the dispatcher fails to start, set
+`RAPTOR_CC_CREDENTIAL_MODE=proxy`. Otherwise a standalone job defaults to
+`env` mode, where selected provider credentials are available to guest tools.
+No guest receives the host's home directory, worker socket or session token.
 
 Pure-LLM Claude children run without internal tools or MCP servers, from a
 private neutral working directory.
@@ -221,9 +233,9 @@ when a sandbox is available. An inventory test looks for new programmatic
 dispatch references so this condition cannot be bypassed by adding a caller
 elsewhere in the codebase.
 
-The `/agentic --understand` and `/agentic --validate` passes use a different
-gate. They may run when a human is present or when RAPTOR can establish an
-effective sandbox. A non-interactive run without that containment is refused.
+The `/agentic --understand` and `/agentic --validate` policy gate accepts
+a human-attended session or VM availability. The launcher independently
+requires a working VM for every delegation, including interactive runs.
 
 Approval comes from the operator, not from another agent or from text found in
 an artefact. An interactive session establishes that a human is available; it

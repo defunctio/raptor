@@ -187,7 +187,8 @@
         "BuildDetector._dry_run"
       ],
       "contracts": [
-        "core/build/tests/test_synthesised_javac_hardening.py::test_dry_run_passes_read_confinement"
+        "core/build/tests/test_synthesised_javac_hardening.py::test_dry_run_passes_read_confinement",
+        "core/build/tests/test_synthesised_javac_hardening.py::test_cc_suggest_flags_passes_read_confinement"
       ]
     },
     {
@@ -328,6 +329,16 @@
       ],
       "contracts": [
         "core/binary/tests/test_additional_wrapper_contracts.py::test_small_parser_adapter_reaches_sandbox[addr2line]"
+      ]
+    },
+    {
+      "source": "core/llm/cc_agent.py",
+      "entrypoints": [
+        "run_cc_agent"
+      ],
+      "contracts": [
+        "core/orchestration/tests/test_prompt_file_lifetime.py::test_proxy_credentials_and_system_prompt_stay_off_host_argv",
+        "core/sandbox/tests/test_agent_vm.py::test_vm_process_is_closed_on_interrupt_without_inheriting_host"
       ]
     },
     {
@@ -676,7 +687,7 @@
         "invoke_cc_simple"
       ],
       "contracts": [
-        "packages/llm_analysis/tests/test_cc_dispatch_sandbox.py::test_sysprompt_tempfile_readable_inside_restrict_reads_sandbox"
+        "packages/llm_analysis/tests/test_cc_dispatch_sandbox.py::test_review_gets_only_target_and_ephemeral_scratch"
       ]
     },
     {

@@ -2889,6 +2889,34 @@ class TestValidateDataflowClaims:
         assert results_by_id["F1"]["dataflow_validation"]["verdict"] == "refuted"
         assert results_by_id["F2"]["dataflow_validation"]["verdict"] == "refuted"
 
+    def test_terminal_budget_stop_prevents_another_validation(self, tmp_path):
+        from core.llm.budget_errors import LLMGovernorExceededError
+        from packages.llm_analysis.dataflow_validation import _ask_llm_for_predicates
+
+        items = [{"finding_id": name, "tool": "semgrep", "file_path": f"{name}.c",
+                  "start_line": 1, "cwe_id": "CWE-78"} for name in ("a", "b")]
+        records = {k: {"dataflow_summary": k, "is_exploitable": True, "cwe_id": "CWE-78"}
+                   for k in ("a", "b")}
+        stopped = LLMGovernorExceededError("run limit")
+        client = MagicMock()
+        client.generate_structured.side_effect = stopped
+
+        def request(hypothesis, finding, adapter, llm_client, **kwargs):
+            _ask_llm_for_predicates(hypothesis, llm_client, "cpp")
+            pytest.fail("terminal stop was consumed")
+
+        with (
+            patch("packages.hypothesis_validation.adapters.CodeQLAdapter.is_available", return_value=True),
+            patch("packages.llm_analysis.dataflow_validation._validate_one_hypothesis", side_effect=request),
+            pytest.raises(LLMGovernorExceededError) as caught,
+        ):
+            validate_dataflow_claims(
+                findings=items, results_by_id=records, codeql_db=self._setup_db(tmp_path),
+                repo_path=tmp_path, llm_client=client, deep_validate=True,
+            )
+        assert caught.value is stopped
+        client.generate_structured.assert_called_once()
+
     def test_validation_exception_does_not_crash_loop(self, tmp_path):
         from packages.hypothesis_validation.adapters.base import ToolEvidence
         db = self._setup_db(tmp_path)

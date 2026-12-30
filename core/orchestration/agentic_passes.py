@@ -1,7 +1,7 @@
 """Pre-scan and post-scan enrichment passes for /agentic.
 
 When the user passes ``--understand`` or ``--validate``, these functions
-dispatch ``claude -p`` subprocesses with the relevant skill loaded. Both
+dispatch ``claude -p`` in disposable Linux VMs with the relevant skill. Both
 passes are first-class run dirs created via libexec/raptor-run-lifecycle,
 so the resulting artefacts are project-aware and discoverable by the
 existing /understand → /validate bridge:
@@ -19,11 +19,11 @@ existing /understand → /validate bridge:
                 is_exploitable == True or confidence == "high",
                 persists them to a file (defending against finding_id
                 prompt injection), then runs the /validate skill via
-                claude -p. The bridge tier-2 lookup finds the
-                understand sibling automatically — no copying.
+                claude -p. Only explicitly staged prior-phase
+                artefacts are available in the guest.
 
 Both passes degrade gracefully:
-  - claude not on PATH      -> skipped, base pipeline still runs
+  - agent VM unavailable    -> skipped, base pipeline still runs
   - block_cc_dispatch=True  -> skipped (untrusted target repo)
   - lifecycle start fails   -> skipped, no orphan dir
   - subprocess fails        -> lifecycle marked failed, base pipeline continues
@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core.llm.cc_agent import GUEST_RAPTOR
 from core.json import load_json, save_json
 from core.run.finding_status import read_verdict
 from core.orchestration.skill_dispatch import (
@@ -57,9 +58,6 @@ from core.schema_constants import CONFIDENCE_LEVELS
 from core.security.log_sanitisation import escape_nonprintable
 
 logger = logging.getLogger(__name__)
-
-# core/orchestration/agentic_passes.py -> repo root (parents[2])
-_RAPTOR_DIR = Path(__file__).resolve().parents[2]
 
 # Canonical "high" confidence value. Asserted against the enum at import so a
 # future reorder of CONFIDENCE_LEVELS can't silently break post-pass selection.
@@ -186,13 +184,7 @@ def _run_understand_prepass_unsafe(
             return f"context-map.json invalid: {shape_error}"
         return None
 
-    # The shared runner adds str(_RAPTOR_DIR) on top of the calibrated
-    # readable_paths so the LLM-directed Bash tool can invoke
-    # libexec/raptor-normalize-context-map (MAP-5) and
-    # libexec/raptor-coverage-summary --mark ... --map-grade (MAP-6,
-    # map-grade: examination evidence only, never review credit) —
-    # those scripts live under RAPTOR_DIR. target + understand_dir are
-    # auto-allowlisted via the target=/output= positional args.
+    # The guest image contains the trusted RAPTOR skills and helpers.
     dispatch = run_skill_dispatch(
         command="understand",
         target=target,
@@ -275,7 +267,7 @@ def run_validate_postpass(
     """Run /validate against findings flagged exploitable or high-confidence.
 
     Creates a proper /validate run directory as a sibling of the agentic dir
-    so the bridge's tier-2 lookup finds any /understand sibling automatically.
+    with access limited to the declared snapshots.
 
     ``allow_unreachable`` is forwarded into the validate-driver prompt so
     the claude-code sub-agent knows the operator opted into in-isolation
@@ -386,16 +378,15 @@ def _run_validate_postpass_unsafe(
         # (stale source drift).
         from core.inventory import checklist_exists
         agentic_checklist = agentic_out_dir / "checklist.json"
-        # Either on-disk form qualifies: the pointer names the SLOT
-        # path, and the /validate reader resolves single-file vs
-        # sharded itself.
+        # The run directory is already resolved. Keep its final component
+        # lexical since the VM stages a project link at the run-local slot.
         if checklist_exists(agentic_out_dir):
             save_json(
                 validate_dir / "parent-checklist-pointer.json",
                 {
-                    "checklist_path": str(agentic_checklist.resolve()),
+                    "checklist_path": str(agentic_checklist),
                     "expected_target_path": str(target),
-                    "expected_root_dir": str(agentic_out_dir.resolve()),
+                    "expected_root_dir": str(agentic_out_dir),
                 },
             )
 
@@ -421,11 +412,7 @@ def _run_validate_postpass_unsafe(
             len(selected) + len(audit_selected),
             allow_unreachable=allow_unreachable)
 
-    # /validate's tool list is broad (Bash for sandbox prep, SMT,
-    # feasibility helpers), all of which run from RAPTOR_DIR/libexec;
-    # agentic_out_dir (context_dirs) holds the prior phases' artefacts
-    # the LLM reads back. restrict_reads still applies — those paths
-    # are in readable_paths; $HOME secrets stay denied.
+    # Prior-phase artefacts are a read-only snapshot in the child VM.
     dispatch = run_skill_dispatch(
         command="validate",
         target=target,
@@ -1104,7 +1091,7 @@ def _build_understand_prompt(target: Path, understand_dir: Path) -> str:
     # escapes that the model still reads as a path string.
     safe_target = escape_nonprintable(str(target))
     safe_dir = escape_nonprintable(str(understand_dir))
-    safe_raptor = escape_nonprintable(str(_RAPTOR_DIR))
+    safe_raptor = GUEST_RAPTOR
     threat_model = _threat_model_prompt_block(target)
     return f"""You are running the /understand --map workflow on a target repository
 as a pre-pass for the /agentic security workflow.
@@ -1144,7 +1131,7 @@ def _build_validate_prompt(target: Path, agentic_out_dir: Path, validate_dir: Pa
     safe_validate = escape_nonprintable(str(validate_dir))
     safe_report = escape_nonprintable(str(analysis_report))
     safe_selection = escape_nonprintable(str(selection_file))
-    safe_raptor = escape_nonprintable(str(_RAPTOR_DIR))
+    safe_raptor = GUEST_RAPTOR
     threat_model = _threat_model_prompt_block(target)
     allow_unreachable_note = ""
     if allow_unreachable:
@@ -1189,10 +1176,7 @@ Steps:
    already created it via the run lifecycle — do not call
    libexec/raptor-run-lifecycle.
 
-3. If a /understand pre-pass ran in this session, its run directory is a
-   sibling of the agentic out_dir. The /validate bridge (tier-2 sibling
-   search and tier-3 global lookup) finds it automatically — no manual
-   wiring needed.
+3. Use only the staged inputs. The VM has no access to other host runs.
 
 4. Write the final validation-report.md into {safe_validate}.
 

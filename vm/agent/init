@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /dev/pts /dev/shm /home /run /tmp
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o nosuid,nodev,size=128m tmpfs /dev/shm
+chmod 1777 /tmp
+ip link set lo up
+exec /usr/bin/python3 -EsB -m agent_vm.guest

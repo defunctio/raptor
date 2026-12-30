@@ -27,6 +27,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from core.llm.budget_errors import is_budget_exceeded_error
 from core.llm.coerce import structured_result, to_lower_token_safe
 from core.paths import strip_file_uri
 from core.run.finding_status import read_verdict
@@ -703,7 +704,9 @@ def validate_dataflow_claims(
                     deep_validate=effective_deep_validate,
                     tier1_batch=tier1_batch,
                 )
-            except Exception as e:  # noqa: BLE001 — never let a single validation crash the loop
+            except Exception as e:  # noqa: BLE001 — isolate ordinary item errors
+                if is_budget_exceeded_error(e):
+                    raise
                 logger.warning(
                     "dataflow validation errored on %s (lang adapter %s): %s",
                     fid, adapter.name, e,
@@ -2745,6 +2748,8 @@ def _ask_llm_for_predicates(
             task_type="audit",
         )
     except Exception as e:  # noqa: BLE001 — fail-open validation loop
+        if is_budget_exceeded_error(e):
+            raise
         logger.warning("LLM call for predicates failed: %s", e)
         return None
     # DispatchClient returns a dict on success, None on failure; other

@@ -119,7 +119,10 @@ The repository being analysed can attack the analyst: through malicious code,
 repo-controlled configuration, prompt injection, or content rendered in a report.
 RAPTOR addresses those surfaces with several boundaries:
 
-- **Layered process isolation.** The custom sandbox combines Linux namespaces,
+- **Disposable agent VMs.** RAPTOR launches each tool-enabled Claude Code
+  delegation in a fresh Linux VM with no shared host filesystem or network
+  card. [Set up agent VMs](docs/agent-vm.md) before using these passes.
+- **Other tools.** The process sandbox combines Linux namespaces,
   Landlock, seccomp, and resource limits; macOS uses Seatbelt. Policies constrain
   filesystem access, network connections, syscalls, process creation, and resource
   consumption according to the tool, platform, and profile.
@@ -157,6 +160,8 @@ and [WSL requirements](docs/wsl.md) for the exact contracts and residual risks.
   standalone SCA does not require it.
 - **Interactive shell:** Claude Code with an active subscription or an
   Anthropic API key. The installation route below also uses Node.js 18+.
+- **Delegated agents** require QEMU with KVM on Linux or HVF on macOS,
+  a trusted [guest image](docs/agent-vm.md) and a provider credential route.
 - **Standalone CLI:** Claude Code is optional. LLM-assisted analysis needs a
   configured provider; mechanical scans can run without an LLM.
 

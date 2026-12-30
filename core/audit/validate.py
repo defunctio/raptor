@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
+from core.llm.cc_agent import GUEST_RAPTOR
 from core.json import load_json, save_json
 from core.orchestration.skill_dispatch import (
     MAX_VALIDATE_FINDINGS,
@@ -47,7 +48,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_RAPTOR_DIR = Path(os.environ["RAPTOR_DIR"])
 # Re-exported from the shared skill-dispatch substrate (kept as a module
 # attribute so tests/monkeypatchers can dial the cap per-module).
 _MAX_VALIDATE_FINDINGS = MAX_VALIDATE_FINDINGS
@@ -415,13 +415,13 @@ def _dispatch_validate_unsafe(
 
         from core.inventory import checklist_exists
         audit_checklist = audit_out_dir / "checklist.json"
-        # Either on-disk form qualifies (the pointer names the SLOT
-        # path; the /validate reader resolves the form itself).
+        # Name the staged run-local slot. Resolving the final component
+        # here would point outside the guest's grant for a project link.
         if checklist_exists(audit_out_dir):
             save_json(
                 validate_dir / "parent-checklist-pointer.json",
                 {
-                    "checklist_path": str(audit_checklist.resolve()),
+                    "checklist_path": str(audit_checklist),
                     "expected_target_path": str(target_path),
                     "expected_root_dir": str(audit_out_dir),
                 },
@@ -561,7 +561,7 @@ def _build_audit_validate_prompt(
     safe_audit = escape_nonprintable(str(audit_out_dir))
     safe_validate = escape_nonprintable(str(validate_dir))
     safe_selection = escape_nonprintable(str(selection_file))
-    safe_raptor = escape_nonprintable(str(_RAPTOR_DIR))
+    safe_raptor = GUEST_RAPTOR
     threat_model = _threat_model_prompt_block(target)
     return f"""You are running the /validate post-pass for the /audit security
 review. The audit loop has finished and produced {findings_count} findings
@@ -588,8 +588,7 @@ Steps:
    already created it via the run lifecycle — do not call
    libexec/raptor-run-lifecycle start.
 
-3. If /understand ran beforehand, its run directory is a sibling of the
-   audit out_dir. The /validate bridge finds it automatically.
+3. Use only the staged inputs. The VM has no access to other host runs.
 
 4. Write the final validation-report.md into {safe_validate}.
 

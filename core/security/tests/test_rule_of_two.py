@@ -109,7 +109,7 @@ class TestAgenticPassGate:
         self._run(human=True, sandbox=True)  # no raise
 
     def test_human_no_sandbox_allows(self):
-        # Interactive operator who disabled the sandbox — they own the risk.
+        # A human satisfies this gate. Launch still requires an agent VM.
         self._run(human=True, sandbox=False)
 
     def test_sandbox_no_human_allows(self):
@@ -134,12 +134,8 @@ class TestAgenticPassGate:
         with pytest.raises(NonInteractiveError, match="Write and Bash"):
             self._run(human=False, sandbox=False)
 
-    def test_error_mentions_both_remedies(self):
-        # The message must point at both escape hatches: enable sandbox OR
-        # run interactively. Otherwise an operator only learns half the fix.
-        with pytest.raises(NonInteractiveError, match="sandbox"):
-            self._run(human=False, sandbox=False)
-        with pytest.raises(NonInteractiveError, match="interactive session"):
+    def test_error_points_to_vm_setup(self):
+        with pytest.raises(NonInteractiveError, match="agent VM.*docs/agent-vm.md"):
             self._run(human=False, sandbox=False)
 
 
@@ -331,60 +327,18 @@ class TestSessionHumanTerminal:
 
 
 class TestSandboxWillContain:
-
-    def test_false_when_cli_disabled(self, monkeypatch):
+    @pytest.mark.parametrize("available", [False, True])
+    @pytest.mark.parametrize("profile", ["none", "full", "debug", "network-only"])
+    def test_vm_admission_is_independent_of_host_sandbox(self, monkeypatch, profile, available):
         from core.sandbox import state
-        monkeypatch.setattr(state, "_cli_sandbox_disabled", True, raising=False)
+        monkeypatch.setattr(state, "_cli_sandbox_disabled", profile == "none", raising=False)
+        monkeypatch.setattr(state, "_cli_sandbox_profile", profile, raising=False)
+        monkeypatch.setattr("core.sandbox.check_agent_vm_available", lambda: available)
+        assert r2._sandbox_will_contain() is available
+
+    def test_discovery_error_cannot_authorise_a_job(self, monkeypatch):
+        def fail():
+            raise OSError("unavailable")
+
+        monkeypatch.setattr("core.sandbox.check_agent_vm_available", fail)
         assert r2._sandbox_will_contain() is False
-
-    def test_false_when_profile_none(self, monkeypatch):
-        from core.sandbox import state
-        monkeypatch.setattr(state, "_cli_sandbox_disabled", False, raising=False)
-        monkeypatch.setattr(state, "_cli_sandbox_profile", "none", raising=False)
-        assert r2._sandbox_will_contain() is False
-
-    def test_true_when_enabled_and_capable(self, monkeypatch):
-        from core.sandbox import state
-        monkeypatch.setattr(state, "_cli_sandbox_disabled", False, raising=False)
-        monkeypatch.setattr(state, "_cli_sandbox_profile", None, raising=False)
-        patch_module_attribute(monkeypatch, r2, 'sys', "platform", "linux")
-        monkeypatch.setattr(
-            "core.sandbox.context.check_landlock_available", lambda: True
-        )
-        assert r2._sandbox_will_contain() is True
-
-    def test_false_when_platform_cannot_enforce(self, monkeypatch):
-        from core.sandbox import state
-        monkeypatch.setattr(state, "_cli_sandbox_disabled", False, raising=False)
-        monkeypatch.setattr(state, "_cli_sandbox_profile", None, raising=False)
-        patch_module_attribute(monkeypatch, r2, 'sys', "platform", "linux")
-        monkeypatch.setattr(
-            "core.sandbox.context.check_landlock_available", lambda: False
-        )
-        assert r2._sandbox_will_contain() is False
-
-    def test_false_when_network_only_profile(self, monkeypatch):
-        # network-only has use_landlock=False — egress is restricted but the
-        # filesystem is open, so the untrusted sub-agent isn't write-confined.
-        # Must NOT count as contained even though Landlock is available.
-        from core.sandbox import state
-        monkeypatch.setattr(state, "_cli_sandbox_disabled", False, raising=False)
-        monkeypatch.setattr(state, "_cli_sandbox_profile", "network-only",
-                            raising=False)
-        patch_module_attribute(monkeypatch, r2, 'sys', "platform", "linux")
-        monkeypatch.setattr(
-            "core.sandbox.context.check_landlock_available", lambda: True
-        )
-        assert r2._sandbox_will_contain() is False
-
-    def test_true_for_debug_profile_when_capable(self, monkeypatch):
-        # debug relaxes seccomp (ptrace) but keeps use_landlock=True, so
-        # filesystem writes are still confined → contained.
-        from core.sandbox import state
-        monkeypatch.setattr(state, "_cli_sandbox_disabled", False, raising=False)
-        monkeypatch.setattr(state, "_cli_sandbox_profile", "debug", raising=False)
-        patch_module_attribute(monkeypatch, r2, 'sys', "platform", "linux")
-        monkeypatch.setattr(
-            "core.sandbox.context.check_landlock_available", lambda: True
-        )
-        assert r2._sandbox_will_contain() is True

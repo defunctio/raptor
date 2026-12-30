@@ -1,0 +1,285 @@
+"""Claude Code policies shared by every tool-enabled Python delegation."""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import subprocess
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+from core.llm.cc_adapter import CCDispatchConfig
+from core.sandbox.agent_vm.protocol import AGENT as GUEST_AGENT
+from core.sandbox.agent_vm.protocol import PORT, PROMPT
+from core.sandbox.agent_vm.protocol import RAPTOR as GUEST_RAPTOR
+from core.sandbox.errors import SandboxSetupError
+from core.security.credential_env import ANTHROPIC_FIRST_PARTY_AUTH_VARS
+
+logger = logging.getLogger(__name__)
+_CC_CREDENTIAL_MODE_ENV = "RAPTOR_CC_CREDENTIAL_MODE"
+_ORIGIN = f"http://127.0.0.1:{PORT}"
+_AUX_MODELS = (
+    "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+)
+_MODEL_VARS = (*_AUX_MODELS, "ANTHROPIC_MODEL", "RAPTOR_CC_MODEL", "RAPTOR_CC_FALLBACK_MODEL")
+# A second, deliberately small allowlist after cc_subprocess_env. Never
+# forward host path/configuration lookups, proxy passwords, session tokens
+# or an entire provider prefix into a machine handling hostile inputs.
+_SELECTION = frozenset({
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_SKIP_MANTLE_AUTH", "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_BEDROCK_MANTLE_BASE_URL", "RAPTOR_CI",
+})
+_ANTHROPIC_AUTH = frozenset({
+    *ANTHROPIC_FIRST_PARTY_AUTH_VARS, "ANTHROPIC_CUSTOM_HEADERS",
+})
+_BEDROCK_AUTH = frozenset({
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK", "AWS_REGION", "AWS_DEFAULT_REGION",
+})
+
+
+def _cc_credential_mode() -> str:
+    default = "proxy" if os.environ.get("RAPTOR_LLM_SOCKET") else "env"
+    mode = (os.environ.get(_CC_CREDENTIAL_MODE_ENV) or default).strip().lower()
+    if mode not in ("env", "proxy"):
+        raise SandboxSetupError(f"{_CC_CREDENTIAL_MODE_ENV} must be env or proxy")
+    return mode
+
+
+@dataclass(frozen=True)
+class _CCProxyCredentials:
+    token: str = field(repr=False)
+    token_id: str
+    child_socket: Path
+    budget_usd: float
+
+
+class _CredentialConfigurationError(RuntimeError):
+    """A safe operator message with no provider or socket response bytes."""
+
+
+@dataclass
+class AgentSpend:
+    """One dispatch's host ledger, available even if the VM times out."""
+
+    dispatcher_usd: float = 0.0
+    settlement: str | None = None
+
+    def reconcile(self, reported_usd: float = 0.0) -> float:
+        from core.llm.dispatcher.client import reconcile_child_spend
+
+        try:
+            return reconcile_child_spend(self.dispatcher_usd, reported_usd)
+        except OverflowError:
+            # Unrepresentable CLI metadata must not erase a real booking.
+            return self.dispatcher_usd
+
+
+def _guest_models(
+    config: CCDispatchConfig, *, proxy: bool,
+) -> tuple[CCDispatchConfig, dict[str, str], list[str] | None]:
+    """Resolve the guest command, model environment and token scope together."""
+    from core.llm.config import CLAUDECODE_SESSION_MODEL
+
+    selection = {key: os.environ.get(key, "").strip() for key in _MODEL_VARS}
+    primary = config.model or selection["RAPTOR_CC_MODEL"] or selection["ANTHROPIC_MODEL"]
+    if primary == CLAUDECODE_SESSION_MODEL:
+        primary = selection["ANTHROPIC_MODEL"]
+    fallback = config.fallback_model or ""
+    env = {key: selection[key] for key in _AUX_MODELS if selection[key]}
+    if proxy and os.environ.get("CLAUDE_CODE_USE_BEDROCK"):
+        from core.llm.bedrock_prefixes import mantle_model_id
+        primary = mantle_model_id(primary) if primary else ""
+        fallback = mantle_model_id(fallback) if fallback else ""
+        env = {key: mantle_model_id(value) for key, value in env.items()}
+    # There is no host session in the VM. Avoid pinning an unknown primary
+    # to a fallback or a small utility model just because one was supplied.
+    models = None
+    if primary:
+        env["ANTHROPIC_MODEL"] = primary
+        models = list(dict.fromkeys(m for m in (primary, fallback, *env.values()) if m))
+    return replace(config, model=primary or None, fallback_model=fallback or None), env, models
+
+
+def _setup_cc_proxy_credentials(
+    budget_usd: str, timeout_s: int, caller_label: str, *, models: list[str] | None = None,
+) -> _CCProxyCredentials:
+    from core.llm.dispatcher.client import mint_child_token
+
+    socket_path = os.environ.get("RAPTOR_LLM_SOCKET")
+    if not socket_path:
+        raise _CredentialConfigurationError("proxy mode requires the RAPTOR_LLM_SOCKET dispatcher route")
+    try:
+        budget = float(budget_usd)
+    except (TypeError, ValueError):
+        raise _CredentialConfigurationError("invalid pass budget") from None
+    if not math.isfinite(budget) or budget <= 0:
+        raise _CredentialConfigurationError("invalid pass budget")
+    # Never expose the worker socket, which also handles token management.
+    child = Path(socket_path).with_name("llm-child.sock")
+    if (not child.is_absolute() or Path(socket_path).name != "llm.sock"
+            or child.is_symlink() or not child.is_socket()):
+        raise _CredentialConfigurationError("missing dispatcher child-plane socket (llm-child.sock)")
+    minted = mint_child_token(
+        budget_usd=budget, models=models, ttl_s=timeout_s + 600, label=caller_label,
+    )
+    return _CCProxyCredentials(minted["token"], minted["token_id"], child, budget)
+
+
+def _settle_cc_proxy_credentials(
+    creds: _CCProxyCredentials, run_dir: Path | None, log_label: str,
+) -> AgentSpend:
+    """Stop new admissions before waiting for the last usage booking."""
+    from core.llm.cost import sanitize_cost
+    from core.llm.dispatcher.client import (
+        child_token_spend,
+        revoke_child_token,
+    )
+    revoked = False
+    try:
+        revoked = revoke_child_token(creds.token_id).get("revoked") is True
+    except (RuntimeError, OSError):
+        logger.warning("%s could not revoke the child token", log_label)
+    spend: dict = {}
+    try:
+        spend = child_token_spend(creds.token_id, wait_for_settlement=True)
+    except (RuntimeError, OSError):
+        logger.warning("%s could not read child-token spend", log_label)
+    pending = spend.get("requests_in_flight")
+    unpriced = spend.get("unpriced_requests")
+    unscanned = spend.get("unscanned_requests")
+    raw = spend.get("spent_usd")
+    booked = sanitize_cost(raw)
+    # A drained request can still lack a price or a usable usage record.
+    # Never mistake a missing or malformed ledger for a completed zero.
+    if (not revoked or spend.get("status") != "revoked"
+            or any(type(n) is not int or n < 0 for n in (pending, unpriced, unscanned))
+            or type(raw) not in (float, int) or raw != booked or unscanned):
+        settlement = "unavailable"
+    elif pending:
+        settlement = "pending"
+    else:
+        settlement = "unpriced" if unpriced else "settled"
+    if settlement != "settled":
+        logger.warning("%s child-token settlement %s, recorded cost is a lower bound",
+                       log_label, settlement)
+    logger.info(
+        "%s: credential-proxy spend $%.4f of $%.2f budget "
+        "(%s requests, token %s)",
+        log_label, booked, creds.budget_usd,
+        spend.get("requests_made", "?"), creds.token_id,
+    )
+    if run_dir is not None:
+        try:
+            from core.json import save_json
+            save_json(run_dir / "cc-proxy-spend.json", {
+                "token_id": creds.token_id,
+                "budget_usd": creds.budget_usd,
+                "dispatcher_spent_usd": booked,
+                # Skills use plain output. Reviewers reconcile the envelope
+                # separately and never share a per-run spend file.
+                "reconciled_usd": booked,
+                "requests_made": spend.get("requests_made", 0),
+                "unpriced_requests": unpriced,
+                "unscanned_requests": unscanned,
+                "cost_is_lower_bound": settlement != "settled",
+                "last_model": spend.get("last_model"),
+                "status": spend.get("status"),
+                "requests_in_flight": pending,
+                "settlement": settlement,
+            })
+        except OSError:
+            logger.warning("%s could not write the child spend ledger", log_label)
+    return AgentSpend(booked, settlement)
+
+
+def _guest_env(creds: _CCProxyCredentials | None, *, skill: bool) -> dict[str, str]:
+    from core.llm.cc_adapter import cc_subprocess_env
+
+    if creds:
+        source = cc_subprocess_env(
+            credential_mode="proxy", proxy_base_url=_ORIGIN, proxy_auth_token=creds.token,
+        )
+        env = {k: v for k, v in source.items() if k in _SELECTION}
+        env["ANTHROPIC_AUTH_TOKEN"] = creds.token
+    else:
+        source = cc_subprocess_env(mint_aws_credentials=True)
+        # Never give an alternate backend the operator's first-party key,
+        # OAuth token or custom headers, even if the host has several logins.
+        allowed = _SELECTION | {*_AUX_MODELS, "ANTHROPIC_MODEL"}
+        if source.get("CLAUDE_CODE_USE_BEDROCK"):
+            allowed |= _BEDROCK_AUTH
+        elif not (source.get("CLAUDE_CODE_USE_VERTEX") or source.get("CLAUDE_CODE_USE_FOUNDRY")):
+            allowed |= _ANTHROPIC_AUTH
+        env = {k: v for k, v in source.items() if k in allowed}
+        for key in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
+            env[key] = _ORIGIN
+    if skill:
+        env["RAPTOR_DIR"] = GUEST_RAPTOR
+        for marker in ("_RAPTOR_TRUSTED", "CLAUDECODE"):
+            if source.get(marker) == "1":
+                env[marker] = "1"
+    return env
+
+
+def run_cc_agent(
+    config: CCDispatchConfig, *, prompt: str, target: Path, caller_label: str,
+    recheck: Callable[[], bool], output: Path | None = None,
+    context_dirs: Sequence[Path] = (), events_output: Path | None = None,
+    ledger: AgentSpend | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Keep host credentials, provider policy and the VM's lifetime together."""
+    from core.llm.cc_adapter import build_cc_command, cc_transport_disabled
+    from core.llm.cc_proxy_hosts import proxy_hosts_for_cc_dispatch
+    from core.llm.litellm_migration import require_migrated
+    from core.sandbox import run_agent_vm
+
+    if config.claude_bin != GUEST_AGENT or not config.strict_mcp:
+        raise SandboxSetupError("Delegations require the guest CLI and strict MCP configuration")
+    if cc_transport_disabled() or os.environ.get("RAPTOR_NO_CLAUDE"):
+        raise SandboxSetupError("Claude Code delegation is disabled")
+    # Check again at the shared boundary, including direct calls and a
+    # configuration change since the orchestrator selected its provider.
+    require_migrated()
+    mode = _cc_credential_mode()
+    creds = None
+    try:
+        try:
+            config, model_env, models = _guest_models(config, proxy=mode == "proxy")
+            if mode == "proxy":
+                creds = _setup_cc_proxy_credentials(
+                    config.budget_usd, config.timeout_s, caller_label, models=models,
+                )
+            env = _guest_env(creds, skill=output is not None)
+            env.update(model_env)
+        except (RuntimeError, ValueError, OSError, KeyError, TypeError) as exc:
+            # A dispatcher or cloud SDK error may echo a credential.
+            detail = str(exc) if isinstance(exc, _CredentialConfigurationError) else type(exc).__name__
+            raise SandboxSetupError(f"credential-{mode} setup failed ({detail})") from None
+        # Keep the system role separate. Only the guest creates the prompt
+        # file, in RAM. Neither prompt goes on the hypervisor command line.
+        cmd = build_cc_command(config, system_prompt_file=PROMPT)
+        return run_agent_vm(
+            cmd, target=target, prompt=prompt, system_prompt=config.system_prompt,
+            timeout=config.timeout_s, output=output, context_dirs=context_dirs,
+            env=env, caller_label=caller_label, events_output=events_output,
+            proxy_hosts=proxy_hosts_for_cc_dispatch(credential_mode=mode, guest=True),
+            dispatcher=creds.child_socket if creds else None, recheck=recheck,
+        )
+    finally:
+        if creds is not None:
+            try:
+                booked = _settle_cc_proxy_credentials(creds, output, caller_label)
+                if ledger is not None:
+                    ledger.dispatcher_usd = booked.dispatcher_usd
+                    ledger.settlement = booked.settlement
+            except Exception:
+                if ledger is not None:
+                    ledger.settlement = "unavailable"
+                logger.warning("%s: credential-proxy settlement failed", caller_label)

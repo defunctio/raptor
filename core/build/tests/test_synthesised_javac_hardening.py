@@ -93,54 +93,34 @@ def test_dry_run_passes_read_confinement(tmp_path):
 
 
 def test_cc_suggest_flags_passes_read_confinement(tmp_path, monkeypatch):
-    """The flag-inference CC child carries backend credentials in its
-    env and reads hostile repo content — the sandbox call must thread
-    restrict_reads + the calibrated CC readable-paths floor, same as
-    the other CC dispatch sites."""
-    import shutil as shutil_mod
+    """The adviser requests a read-only VM and ignores the host tool path."""
+    from core import sandbox
+    from core.llm import cc_agent
 
-    import core.llm.cc_adapter as cc_adapter
-    import core.llm.cc_proxy_hosts as cc_proxy_hosts
-    import core.security.cc_trust as cc_trust
+    captured = {}
 
-    captured: dict = {}
+    def fake_run(config, **kwargs):
+        captured.update(kwargs, config=config)
+        return SimpleNamespace(returncode=0, stdout='{"includes": [], "defines": []}', stderr="")
 
-    def fake_run(cmd, **kwargs):
-        captured.update(kwargs)
-        return SimpleNamespace(
-            returncode=0,
-            stdout='{"includes": [], "defines": []}',
-            stderr="",
-        )
-
-    monkeypatch.setattr(cc_trust, "check_repo_claude_trust",
-                        lambda p: False)
-    monkeypatch.setattr(cc_adapter, "cc_subprocess_env",
-                        lambda **k: {"PATH": "/usr/bin"})
-    monkeypatch.setattr(cc_proxy_hosts, "proxy_hosts_for_cc_dispatch",
-                        lambda b, **k: ["api.anthropic.com"])
-    monkeypatch.setattr(cc_proxy_hosts, "readable_paths_for_cc_dispatch",
-                        lambda b: ["/opt/cc-floor"])
-
-    with mock.patch(
-        "core.build.build_detector._sandbox_run", side_effect=fake_run,
+    view = module_function_view(build_detector, bindings={
+        "_owned_cc_suggest_flags": BuildDetector._cc_suggest_flags,
+    })
+    monkeypatch.delenv("RAPTOR_CC_TRANSPORT_DISABLED", raising=False)
+    monkeypatch.delenv("RAPTOR_NO_CLAUDE", raising=False)
+    with (
+        scoped_function_imports(view, ("_owned_cc_suggest_flags",), {
+            "core.sandbox": sandbox, "core.llm.cc_agent": cc_agent,
+        }) as imports,
+        pytest.MonkeyPatch.context() as scope,
     ):
-        view = module_function_view(build_detector, bindings={
-            "_owned_cc_suggest_flags": BuildDetector._cc_suggest_flags,
-        })
-        with (
-            scoped_function_imports(view, ("_owned_cc_suggest_flags",),
-                                    {"shutil": shutil_mod}) as imports,
-            pytest.MonkeyPatch.context() as scope,
-        ):
-            scope.setattr(imports.shutil, "which", lambda name: "/usr/bin/claude")
-            def suggest_flags(self, failures, language):
-                return view._owned_cc_suggest_flags(self, failures, language)
-
-            scope.setattr(BuildDetector, "_cc_suggest_flags", suggest_flags)
-            BuildDetector(tmp_path)._cc_suggest_flags(
-                [{"file": "a.c", "error": "missing header"}], "cpp",
-            )
-
-    assert captured.get("restrict_reads") is True
-    assert captured.get("readable_paths") == ["/opt/cc-floor"]
+        scope.setattr(getattr(imports, "core.sandbox"), "check_agent_vm_available", lambda: True)
+        scope.setattr(getattr(imports, "core.llm.cc_agent"), "run_cc_agent", fake_run)
+        view._owned_cc_suggest_flags(
+            BuildDetector(tmp_path), [{"file": "a.c", "error": "missing header"}], "cpp",
+        )
+    assert captured["config"].claude_bin == cc_agent.GUEST_AGENT
+    assert captured["config"].tools == "Read,Grep,Glob"
+    assert captured["config"].strict_mcp
+    assert captured["target"] == tmp_path
+    assert captured.get("output") is None

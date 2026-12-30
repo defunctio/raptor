@@ -58,6 +58,11 @@ See [dependencies](dependencies.md) for SDK installation.
 
 ### Claude Code transport
 
+The host CLI transport described here handles tool-free model calls.
+RAPTOR runs tool-enabled delegations in [disposable VMs](agent-vm.md)
+with their own Linux CLI and credential route. A working interactive
+login alone does not provision the guest.
+
 When no other provider is configured but the `claude` CLI is on PATH,
 RAPTOR dispatches LLM calls through `claude -p` subprocesses. By
 default children are pinned via `--model` to the backend-resolved
@@ -140,7 +145,7 @@ cache TTL is minutes).
 #### Security posture
 
 Pure-LLM children run with all internal tools disabled
-(`--allowed-tools ""`), zero MCP servers (`--strict-mcp-config` with
+(`--tools ""` and `--allowed-tools ""`), zero MCP servers (`--strict-mcp-config` with
 an empty config), no session persistence, a sanitised environment
 (safe-env baseline + backend auth families only), and a private
 mode-0700 neutral working directory — which also means no project

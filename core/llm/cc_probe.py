@@ -226,7 +226,7 @@ def probe_cc_session_model(
     cmd = [
         resolved_bin, "-p",
         "--no-session-persistence",
-        "--allowed-tools", "",
+        "--tools", "", "--allowed-tools", "",
         "--max-budget-usd", _PROBE_BUDGET_USD,
         "--output-format", "json", *JSON_ENVELOPE_SETTINGS,
         "--strict-mcp-config", "--mcp-config", '{"mcpServers": {}}',

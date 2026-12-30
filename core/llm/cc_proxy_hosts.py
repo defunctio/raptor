@@ -1,5 +1,8 @@
-"""Sandbox policy for cc_dispatch sites — proxy-hosts allowlist
-and readable-paths set.
+"""Provider host policy for Claude Code and legacy host calibration.
+
+Agent VMs use the operator override and static provider rules. A host
+installation cannot describe a VM and is never invoked for VM policy.
+The calibration and readable-path helpers concern host tools only.
 
 Resolution layers (priority high → low):
 
@@ -380,6 +383,7 @@ def proxy_hosts_for_cc_dispatch(
     claude_bin: str | None = None,
     *,
     credential_mode: str = "env",
+    guest: bool = False,
 ) -> list[str]:
     """Return the egress proxy hostname allowlist for a cc_dispatch
     invocation, given the current process env + operator config.
@@ -387,8 +391,8 @@ def proxy_hosts_for_cc_dispatch(
     Args:
         claude_bin: explicit Claude Code binary path. When provided,
             calibration fingerprints exactly that binary; when None,
-            falls back to PATH lookup. cc_dispatch sites should
-            pass the same value they'll spawn so the policy matches.
+            falls back to PATH lookup for host calls only.
+        guest: skip calibration. A host CLI is not the guest executable.
         credential_mode: ``"proxy"`` returns the loopback-only
             allowlist — a credential-proxy child talks solely to the
             local LLM dispatcher, so every remote host (including the
@@ -413,7 +417,7 @@ def proxy_hosts_for_cc_dispatch(
             return list(_LOOPBACK_ONLY_HOSTS)
         return override
 
-    calibrated = _calibrated_proxy_hosts(claude_bin)
+    calibrated = None if guest else _calibrated_proxy_hosts(claude_bin)
     if calibrated is not None:
         return calibrated
 
@@ -501,10 +505,8 @@ def readable_paths_for_cc_dispatch(
     ``open()``/``stat()`` syscalls, so it structurally cannot record
     the ``execve`` of the binary itself — a calibrated-only policy
     can't even exec the CLI (observed as `/validate` post-pass exit
-    126 with empty stderr). Every path-using cc_dispatch site
-    (cc_dispatch.invoke_cc_simple + agentic_passes' /understand
-    prepass + /validate postpass) routes through this so per-binary
-    calibration takes effect everywhere the policy matters.
+    126 with empty stderr). VM dispatch never grants access to any
+    of these host paths.
 
     The Python runtime paths cover the CLI child's Bash tools running
     RAPTOR's ``#!/usr/bin/env python3`` libexec scripts: when RAPTOR

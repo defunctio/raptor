@@ -187,6 +187,25 @@ class TestEvaluationSchema:
 
 # validate() ------------------------------------------------------------------
 
+@pytest.mark.parametrize("phase", ["selection", "evaluation"])
+def test_run_budget_stop_survives_validation_adapter(phase):
+    from core.llm.budget_errors import LLMBudgetExceededError
+    from packages.hypothesis_validation.runner import _ask_llm_to_select_tool
+
+    refusal = LLMBudgetExceededError("run limit")
+    client = MagicMock()
+    client.generate_structured.side_effect = refusal
+    item = Hypothesis(claim="synthetic", target=Path("/src"))
+    with pytest.raises(LLMBudgetExceededError) as caught:
+        if phase == "selection":
+            _ask_llm_to_select_tool(item, [FakeAdapter("test")], client, task_type="audit")
+        else:
+            sample = ToolEvidence(tool="test", rule="", success=False, matches=[], summary="")
+            _evaluate_with_refinement(item, sample, client, task_type="audit")
+    assert caught.value is refusal
+    client.generate_structured.assert_called_once()
+
+
 class TestValidateConfirmation:
     def test_confirmed_when_tool_finds_matches(self):
         h = Hypothesis(claim="c", target=Path("/src"))
