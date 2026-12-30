@@ -71,10 +71,47 @@ def dispatch_probe():
         print(json.dumps({"includes": [], "defines": ["-DVM_PROBE"]}))
 
 
+def transfer_probe(request):
+    """Exercise concurrent loopback streams and both pipes with generated data."""
+    from contextlib import ExitStack
+
+    assert Path("/probe-only").is_file() and os.geteuid() == 1000
+    assert [name for _, name in socket.if_nameindex()] == ["lo"]
+    source = Path(request["target"])
+    count, size = request["files"], request["bytes"]
+    assert len(list(source.iterdir())) == count
+    for index in range(count):
+        path = source / f"{index}.txt"
+        assert not os.access(path, os.W_OK)
+        assert path.read_bytes() == index.to_bytes(4, "big") * (size // 4)
+    with ExitStack() as stack:
+        streams = []
+        for number in range(request["streams"]):
+            client = stack.enter_context(socket.create_connection(("127.0.0.1", 61781), timeout=30))
+            client.sendall(bytes([number]))
+            streams.append((client, stack.enter_context(client.makefile("rb"))))
+        for step in range(request["rounds"]):
+            messages = []
+            for number, (_, reader) in enumerate(streams):
+                expected = bytes([number, step]) * (request["packet"] // 2)
+                message = reader.read(len(expected))
+                assert message == expected
+                messages.append(message)
+            # No reply can arrive until both pipes are active in this wave.
+            for pipe, marker in ((sys.stdout, b"O"), (sys.stderr, b"E")):
+                pipe.buffer.write(marker * request["pipe"])
+                pipe.buffer.flush()
+            for (client, _), message in zip(streams, messages, strict=True):
+                client.sendall(message)
+    Path("transfer.txt").write_bytes(b"0123456789abcdef" * (request["report"] // 16))
+
+
 def main():
     if "--tools" in sys.argv:
         return dispatch_probe()
     request = json.load(sys.stdin)
+    if request.get("workload") == "transport":
+        return transfer_probe(request)
     target = Path(request["target"])
     here = Path.cwd()
     if request.get("run"):
