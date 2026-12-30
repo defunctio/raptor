@@ -1,0 +1,237 @@
+"""Exercise durable VM booking recovery without a provider or a guest."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+
+from core.llm.budget_errors import LLMBudgetExceededError
+from core.llm.dispatcher import client, vm_settlement as journal
+from core.sandbox.tests.test_agent_vm_policy import _operator
+from vm.agent import reconcile
+
+PUBLIC_ID = "7" * 16
+
+
+@pytest.fixture
+def route(tmp_path, short_sock_dir, monkeypatch):
+    child = short_sock_dir / "llm-child.sock"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("RAPTOR_LLM_SOCKET", str(child.with_name("llm.sock")))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "private-fixture")
+    revoked = Mock(return_value={"revoked": True, "token_id": PUBLIC_ID})
+    spend = Mock(return_value={
+        "token_id": PUBLIC_ID, "spent_usd": 0.75, "status": "revoked", "requests_in_flight": 0,
+        "unpriced_requests": 0, "unscanned_requests": 0,
+    })
+    monkeypatch.setattr(client, "revoke_child_token", revoked)
+    monkeypatch.setattr(client, "child_token_spend", spend)
+    monkeypatch.setattr(client, "mint_child_token", lambda *a, **kw: pytest.fail("unexpected mint"))
+    monkeypatch.setattr("core.sandbox.run_agent_vm", lambda *a, **kw: pytest.fail("unexpected launch"))
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(str(child))
+        yield SimpleNamespace(child=child, revoked=revoked, spend=spend)
+
+
+def _pending(route):
+    with journal.begin(PUBLIC_ID, route.child) as booking:
+        booking.finish(0.25, "pending")
+    return booking.handle
+
+
+def test_delayed_usage_replaces_floor_once_and_retains_higher_cli_cost(route):
+    handle = _pending(route)
+    journal.reported(handle, 0.40)
+    route.spend.return_value.update(requests_in_flight=1, spent_usd=0.35)
+    waiting = journal.recover(handle)
+    assert waiting["cost_is_lower_bound"] and waiting["increase_usd"] == 0.0
+    route.spend.return_value.update(requests_in_flight=0, spent_usd=0.75)
+    settled = journal.recover(handle)
+    assert settled["initial_usd"] == 0.4 and settled["reconciled_usd"] == 0.75
+    assert settled["initial_status"] == "pending" and settled["increase_usd"] == pytest.approx(0.35)
+    assert not settled["cost_is_lower_bound"]
+    assert journal.recover(handle)["increase_usd"] == 0.0
+    assert route.spend.call_count == 2
+    journal.reported(handle, 0.80)
+    journal.reported(handle, 0.20)
+    assert journal.recover(handle)["reconciled_usd"] == 0.8
+
+
+def test_dead_worker_leaves_only_a_public_reference_and_releases_lock(route, tmp_path):
+    # Exit without running any Python finalizers, as in a killed worker.
+    program = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd()))
+from core.llm.dispatcher.vm_settlement import begin
+with begin(sys.argv[1], Path(sys.argv[2])):
+    os._exit(17)
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", program, PUBLIC_ID, str(route.child)],
+        cwd=Path(__file__).resolve().parents[3], timeout=30, stdin=subprocess.DEVNULL,
+        env={"PATH": os.defpath, "HOME": str(tmp_path)}, capture_output=True,
+    )
+    assert result.returncode == 17 and not result.stdout
+    prior, = journal.history()
+    assert prior["cost_is_lower_bound"] and prior["initial_usd"] == 0.0
+    assert journal.recover(prior["job"])["reconciled_usd"] == 0.75
+    committed, = journal.history()
+    assert committed["status"] == "settled" and committed["initial_status"] == "unavailable"
+    for file in journal._directory().iterdir():
+        assert file.stat().st_mode & 0o077 == 0
+        raw = file.read_text()
+        assert "private-fixture" not in raw and str(route.child) not in raw
+
+
+def test_live_job_and_concurrent_recovery_are_exclusive(route):
+    with journal.begin(PUBLIC_ID, route.child) as booking:
+        with pytest.raises(BlockingIOError):
+            journal.recover(booking.handle)
+        route.revoked.assert_not_called()
+        booking.finish(0.25, "pending")
+    entered, release = threading.Event(), threading.Event()
+
+    def delay(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=10)
+        return route.spend.return_value
+
+    route.spend.side_effect = delay
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(journal.recover, booking.handle)
+        try:
+            assert entered.wait(timeout=10)
+            with pytest.raises(BlockingIOError):
+                journal.recover(booking.handle)
+        finally:
+            release.set()
+        assert first.result()["increase_usd"] == 0.50
+    assert journal.recover(booking.handle)["increase_usd"] == 0.0
+    route.revoked.assert_called_once()
+    route.spend.assert_called_once()
+
+
+@pytest.mark.parametrize("change", [
+    {"unpriced_requests": 1}, {"unscanned_requests": 1}, {"requests_in_flight": 1},
+    {"spent_usd": float("nan")}, {"spent_usd": float("inf")}, {"spent_usd": True},
+    {"spent_usd": 0.1}, {"status": "active"}, {"requests_in_flight": -1},
+    {"unpriced_requests": None}, {"token_id": "other"},
+])
+def test_incomplete_data_never_erases_the_lower_bound(route, change):
+    handle = _pending(route)
+    route.spend.return_value.update(change)
+    result = journal.recover(handle)
+    assert result["cost_is_lower_bound"] and result["reconciled_usd"] >= 0.25
+
+
+def test_missing_dispatcher_or_reused_socket_cannot_close_a_record(route, monkeypatch):
+    handle = _pending(route)
+    monkeypatch.delenv("RAPTOR_LLM_SOCKET")
+    assert journal.recover(handle)["status"] == "unavailable"
+    monkeypatch.setenv("RAPTOR_LLM_SOCKET", str(route.child.with_name("llm.sock")))
+    route.child.unlink()
+    with socket.socket(socket.AF_UNIX) as other:
+        other.bind(str(route.child))
+        assert journal.recover(handle)["cost_is_lower_bound"]
+    route.revoked.assert_not_called()
+
+
+def test_budget_stop_remains_terminal_and_retry_does_not_run_job(route):
+    handle = _pending(route)
+    route.spend.side_effect = LLMBudgetExceededError("budget exceeded")
+    with pytest.raises(LLMBudgetExceededError):
+        journal.recover(handle)
+    item, = journal.history()
+    assert item["status"] == "pending" and item["reconciled_usd"] == 0.25
+
+
+def test_private_cli_summary_and_permanent_unavailability(route, monkeypatch, capsys):
+    handle = _pending(route)
+    route.spend.side_effect = OSError("private-fixture")
+    monkeypatch.setattr(sys, "argv", ["reconcile", "--retry", handle])
+    for _ in range(2):
+        assert reconcile.main() == 1
+        raw = capsys.readouterr().out
+        assert "private-fixture" not in raw and PUBLIC_ID not in raw
+        assert json.loads(raw)["reconciled_usd"] == 0.25
+    monkeypatch.setattr(sys, "argv", ["reconcile"])
+    assert reconcile.main() == 0
+    assert json.loads(capsys.readouterr().out)["jobs"][0]["cost_is_lower_bound"]
+
+
+@pytest.mark.parametrize("bad", ["symlink", "hardlink", "shared", "malformed", "wrong-id"])
+def test_reject_untrusted_record_before_contact(route, bad):
+    handle = _pending(route)
+    path = journal._directory() / (handle + ".json")
+    if bad == "symlink":
+        path.symlink_to(path.rename(path.with_suffix(".other")))
+    elif bad == "hardlink":
+        path.with_suffix(".other").hardlink_to(path)
+    elif bad == "shared":
+        path.chmod(0o640)
+    elif bad == "malformed":
+        path.write_text("{")
+    else:
+        path.write_text(path.read_text().replace(PUBLIC_ID, "8" * 16))
+    with pytest.raises((ValueError, OSError)):
+        journal.recover(handle)
+    route.revoked.assert_not_called()
+
+
+def test_dispatch_registers_before_launch_and_recovers_with_the_real_local_dispatcher(tmp_path):
+    from core.llm import cc_agent as agent
+
+    ledger = agent.AgentSpend()
+    captured = []
+
+    def inspect(cmd, **kwargs):
+        record, = journal.history()
+        assert record["job"] == ledger.job and record["cost_is_lower_bound"]
+        with pytest.raises(BlockingIOError):
+            journal.recover(record["job"])
+        captured.append(kwargs["env"]["ANTHROPIC_AUTH_TOKEN"])
+
+    with _operator(tmp_path), patch("core.sandbox.run_agent_vm", inspect):
+        with patch.object(client, "child_token_spend", side_effect=OSError("offline")):
+            agent.run_cc_agent(
+                agent.CCDispatchConfig(claude_bin=agent.GUEST_AGENT),
+                target=tmp_path / "target", caller_label="fixture", prompt="sample",
+                recheck=lambda: False, ledger=ledger,
+            )
+        assert ledger.job and ledger.settlement == "unavailable"
+        assert ledger.reconcile(0.15) == 0.15
+        summary = journal.recover(ledger.job)
+        assert summary["status"] == "settled" and summary["reconciled_usd"] == 0.15
+        assert summary["increase_usd"] == 0
+        assert not summary["cost_is_lower_bound"]
+        assert len(captured) == 1
+        for path in journal._directory().iterdir():
+            assert captured[0] not in path.read_text()
+
+
+def test_unwritable_or_unsafe_ledger_cannot_start_a_chargeable_job(tmp_path):
+    from core.llm import cc_agent as agent
+    from core.sandbox import SandboxSetupError
+
+    with _operator(tmp_path), patch("core.sandbox.run_agent_vm") as launch:
+        folder = journal._directory()
+        folder.chmod(0o770)
+        with pytest.raises(SandboxSetupError):
+            agent.run_cc_agent(
+                agent.CCDispatchConfig(claude_bin=agent.GUEST_AGENT), target=tmp_path / "target",
+                caller_label="fixture", prompt="sample", recheck=lambda: False,
+            )
+        launch.assert_not_called()
+        events = [json.loads(line)["event"] for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
+        assert events.count("child_token.issue") == events.count("child_token.revoke") == 1
