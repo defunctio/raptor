@@ -12,6 +12,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -24,8 +25,19 @@ from core.testing.proxy_scope import isolated_proxy_scope
 pytestmark = [pytest.mark.integration, pytest.mark.fresh_process]
 
 
+def _group_alive(process):
+    """A reaped supervisor alone cannot prove that the hypervisor exited."""
+    if process.poll() is None:
+        return True
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 @pytest.fixture
-def guest(monkeypatch, tmp_path):
+def guest(monkeypatch, tmp_path, record_property):
     location = os.environ.get("AGENT_VM_TEST_IMAGE")
     if not location:
         pytest.skip("Set AGENT_VM_TEST_IMAGE to a vm/agent/build --probe image")
@@ -50,6 +62,28 @@ def guest(monkeypatch, tmp_path):
     # Different handshakes prevent the probe from being used in production
     # and prevent this test from launching the real CLI.
     monkeypatch.setattr(wire, "VERSION", wire.PROBE_VERSION)
+    launched = []
+    greetings = []
+    expect = runner._expect
+
+    def record(cmd, **kwargs):
+        # QEMU gets exactly one accelerator. No fallback list or optional
+        # acceleration. Count a boot only once the probe answers.
+        assert kwargs["start_new_session"]
+        assert cmd.count("-accel") == 1 and cmd[cmd.index("-accel") + 1] == accel
+        assert cmd[cmd.index("-machine") + 1] == f"{vm.machine},dump-guest-core=off"
+        assert cmd[6] == str(vm.qemu)
+        process = subprocess.Popen(cmd, **kwargs)
+        launched.append(process)
+        return process
+
+    def observe(sock, deadline, data):
+        expect(sock, deadline, data)
+        if data == wire.frame(b"V", wire.PROBE_VERSION):
+            greetings.append(accel)
+
+    patch_module_attribute(monkeypatch, runner, "subprocess", "Popen", record)
+    monkeypatch.setattr(runner, "_expect", observe)
     target = tmp_path / "target"
     target.mkdir()
     (target / "source.txt").write_text("source 🦖")
@@ -81,6 +115,14 @@ def guest(monkeypatch, tmp_path):
         )
 
     yield run
+    # Measure only the process groups created by this test. Never enumerate
+    # or signal another user's guests. Fail closed on an incomplete boot.
+    survivors = sum(_group_alive(process) for process in launched)
+    record_property("vm_launches", len(launched))
+    record_property("vm_survivors", survivors)
+    record_property("vm_accelerator", greetings[0] if len(greetings) == 1 else "unknown")
+    assert len(launched) == 1 and greetings == [accel] and survivors == 0
+    assert launched[0].returncode == 0
     assert (target / "source.txt").read_text() == "source 🦖"
     assert outside.read_text() == "private"
 
@@ -161,20 +203,52 @@ def test_guest_with_denied_connect(guest, hermetic_invalid_dns):
     assert any(e["result"] == "denied_host" for e in proc.sandbox_info["proxy_events"])
 
 
+@pytest.mark.parametrize("route", ["skill", "review", "build"])
+def test_guest_dispatch(guest, tmp_path, monkeypatch, route):
+    from core.build.build_detector import BuildDetector
+    from core.orchestration import skill_dispatch as skill
+    from packages.llm_analysis.cc_dispatch import invoke_cc_simple
+
+    source = tmp_path / "target"
+    output = tmp_path / "reports"
+    output.mkdir()
+    # The full probe contains only the synthetic CLI. Keep local configuration
+    # and provider settings out of these checks, even for direct pytest runs.
+    settings = {
+        "HOME": str(tmp_path), "PATH": os.defpath, "RAPTOR_CC_MODEL": "vm-probe",
+        "RAPTOR_CC_CREDENTIAL_MODE": "env", "_RAPTOR_TRUSTED": "1",
+        "XDG_DATA_HOME": str(tmp_path / "data"),
+    }
+    with patch.dict(os.environ, settings, clear=True), isolated_proxy_scope():
+        if route == "skill":
+            with (patch.object(skill, "start_lifecycle", return_value=skill.LifecycleStart(output)),
+                  patch.object(skill, "_complete_lifecycle") as complete,
+                  patch.object(skill, "fail_lifecycle") as fail):
+                result = skill.run_skill_dispatch(
+                    command="test", target=source, tools="Read", budget_usd="1.00",
+                    timeout_s=210, caller_label="vm-probe", log_label="vm-probe",
+                    build_prompt=lambda _: "offline skill",
+                )
+                assert result.ran
+                complete.assert_called_once()
+                fail.assert_not_called()
+            assert (output / "report.md").read_text() == "skill probe"
+            assert not (output / "sandbox-activity.txt").exists()
+        elif route == "review":
+            review = invoke_cc_simple("offline review", None, source, "unused", output,
+                                      timeout=210, system_prompt="probe role")
+            assert review.result.get("content") == "review probe" and review.cost == 0
+        else:
+            advice = BuildDetector(source)._cc_suggest_flags(
+                [{"file": "source.txt", "error": "synthetic"}], "cpp",
+            )
+            assert advice == {"includes": [], "defines": ["-DVM_PROBE"]}
+
+
 @pytest.mark.parametrize("cancel", [False, True], ids=["deadline", "batch-interrupt"])
 def test_timeout_reaps_machine(guest, monkeypatch, cancel):
     from core.sandbox.agent_vm.cancellation import ReviewBatch
 
-    launched = []
-    popen = subprocess.Popen
-
-    def record(*args, **kwargs):
-        proc = popen(*args, **kwargs)
-        if "-nic" in args[0]:
-            launched.append(proc)
-        return proc
-
-    patch_module_attribute(monkeypatch, runner, "subprocess", "Popen", record)
     timeout = runner._BOOT_TIMEOUT_S + 15
     if cancel:
         # Interrupt from another thread only after the CLI is running and
@@ -206,4 +280,3 @@ def test_timeout_reaps_machine(guest, monkeypatch, cancel):
         with isolated_proxy_scope(), pytest.raises(subprocess.TimeoutExpired) as exc:
             guest("", hang=True, timeout=timeout)
         assert exc.value.stderr == b"probe stderr\n"
-    assert len(launched) == 1 and launched[0].returncode is not None
