@@ -1865,6 +1865,9 @@ class LLMDispatcher:
             "expires_at": rec.expires_at,
             "budget_usd": rec.budget_usd,
             "request_budget": rec.request_budget,
+            # Confirm that the requested scope was installed. Only the
+            # authenticated worker receives this issuance response.
+            "models": list(models) if rec.model_allowlist and models else None,
         }
 
     def renew_worker_token(self, rec: _TokenRecord) -> float:

@@ -5,12 +5,16 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import subprocess
+import time
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from core.llm.cc_adapter import CCDispatchConfig
+from core.sandbox.agent_vm import credentials
 from core.sandbox.agent_vm.protocol import AGENT as GUEST_AGENT
 from core.sandbox.agent_vm.protocol import PORT, PROMPT
 from core.sandbox.agent_vm.protocol import RAPTOR as GUEST_RAPTOR
@@ -45,6 +49,8 @@ _BEDROCK_AUTH = frozenset({
 
 
 def _cc_credential_mode() -> str:
+    if credentials.required():
+        return "proxy"
     default = "proxy" if os.environ.get("RAPTOR_LLM_SOCKET") else "env"
     mode = (os.environ.get(_CC_CREDENTIAL_MODE_ENV) or default).strip().lower()
     if mode not in ("env", "proxy"):
@@ -122,8 +128,9 @@ def _cc_child_socket() -> Path:
 
 def _setup_cc_proxy_credentials(
     budget_usd: str, timeout_s: int, caller_label: str, *, models: list[str] | None = None,
+    mandatory: bool = False,
 ) -> _CCProxyCredentials:
-    from core.llm.dispatcher.client import mint_child_token
+    from core.llm.dispatcher.client import mint_child_token, revoke_child_token
 
     try:
         budget = float(budget_usd)
@@ -132,9 +139,39 @@ def _setup_cc_proxy_credentials(
     if not math.isfinite(budget) or budget <= 0:
         raise _CredentialConfigurationError("invalid pass budget")
     child = _cc_child_socket()
+    if mandatory:
+        from core.sandbox.agent_vm.runner import check_child_socket
+        check_child_socket(child)
+        worker = child.with_name("llm.sock")
+        if (worker.is_symlink() or not worker.is_socket() or worker.stat().st_uid != os.geteuid()
+                or worker.stat().st_nlink != 1):
+            raise _CredentialConfigurationError("missing private dispatcher worker socket")
+        if not models or not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,255}", name) for name in models):
+            raise _CredentialConfigurationError("dispatcher-only requires explicit guest model identifiers")
     minted = mint_child_token(
         budget_usd=budget, models=models, ttl_s=timeout_s + 600, label=caller_label,
     )
+    if mandatory:
+        # Require the dispatcher to acknowledge the scope it installed.
+        # Older dispatchers cannot confirm that a restriction was applied.
+        receipt = minted if isinstance(minted, dict) else {}
+        token, identity = receipt.get("token"), receipt.get("token_id")
+        expires = receipt.get("expires_at")
+        valid_id = isinstance(identity, str) and re.fullmatch("[0-9a-f]{16}", identity)
+        now = time.time()
+        if not (
+            valid_id and isinstance(token, str) and re.fullmatch("[A-Za-z0-9_-]{43}", token)
+            and receipt.get("models") == models
+            and type(receipt.get("budget_usd")) in (int, float) and receipt["budget_usd"] == budget
+            and type(receipt.get("request_budget")) is int and receipt["request_budget"] > 0
+            and isinstance(expires, (int, float)) and now < expires <= now + timeout_s + 600
+        ):
+            if valid_id and isinstance(identity, str):
+                try:
+                    revoke_child_token(identity)
+                except (RuntimeError, OSError):
+                    logger.warning("Could not revoke rejected dispatcher child grant")
+            raise _CredentialConfigurationError("dispatcher did not confirm a valid scoped child token")
     return _CCProxyCredentials(minted["token"], minted["token_id"], child, budget)
 
 
@@ -223,6 +260,30 @@ def _guest_env(creds: _CCProxyCredentials | None, *, skill: bool) -> dict[str, s
     return env
 
 
+def _mandatory_env(creds: _CCProxyCredentials, *, skill: bool) -> dict[str, str]:
+    """Build from fixed loopback endpoints and literal flags. No provider environment copy."""
+    env = {"ANTHROPIC_AUTH_TOKEN": creds.token}
+    if os.environ.get("CLAUDE_CODE_USE_BEDROCK"):
+        env.update({
+            "CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_USE_MANTLE": "1",
+            "CLAUDE_CODE_SKIP_MANTLE_AUTH": "1", "CLAUDE_CODE_SKIP_BEDROCK_AUTH": "1",
+            "ANTHROPIC_BEDROCK_BASE_URL": _ORIGIN + "/bedrock",
+            "ANTHROPIC_BEDROCK_MANTLE_BASE_URL": _ORIGIN + "/bedrock/mantle",
+        })
+    else:
+        if os.environ.get("CLAUDE_CODE_USE_VERTEX") or os.environ.get("CLAUDE_CODE_USE_FOUNDRY"):
+            raise _CredentialConfigurationError("unsupported dispatcher backend")
+        env["ANTHROPIC_BASE_URL"] = _ORIGIN + "/anthropic"
+    if skill:
+        env["RAPTOR_DIR"] = GUEST_RAPTOR
+        for marker in ("_RAPTOR_TRUSTED", "CLAUDECODE"):
+            if os.environ.get(marker) == "1":
+                env[marker] = "1"
+    if os.environ.get("RAPTOR_CI") == "1":
+        env["RAPTOR_CI"] = "1"
+    return env
+
+
 def run_cc_agent(
     config: CCDispatchConfig, *, prompt: str, target: Path, caller_label: str,
     recheck: Callable[[], bool], output: Path | None = None,
@@ -242,16 +303,24 @@ def run_cc_agent(
     # Check again at the shared boundary, including direct calls and a
     # configuration change since the orchestrator selected its provider.
     require_migrated()
-    mode = _cc_credential_mode()
+    mandatory = credentials.required()
+    mode = "proxy" if mandatory else _cc_credential_mode()
     creds = None
     try:
         try:
             config, model_env, models = _guest_models(config, proxy=mode == "proxy")
-            if mode == "proxy":
+            if mandatory:
+                creds = _setup_cc_proxy_credentials(
+                    config.budget_usd, config.timeout_s, caller_label, models=models, mandatory=True,
+                )
+                env = _mandatory_env(creds, skill=output is not None)
+            elif mode == "proxy":
                 creds = _setup_cc_proxy_credentials(
                     config.budget_usd, config.timeout_s, caller_label, models=models,
                 )
-            env = _guest_env(creds, skill=output is not None)
+                env = _guest_env(creds, skill=output is not None)
+            else:
+                env = _guest_env(None, skill=output is not None)
             env.update(model_env)
         except (RuntimeError, ValueError, OSError, KeyError, TypeError) as exc:
             # A dispatcher or cloud SDK error may echo a credential.
@@ -260,13 +329,15 @@ def run_cc_agent(
         # Keep the system role separate. Only the guest creates the prompt
         # file, in RAM. Neither prompt goes on the hypervisor command line.
         cmd = build_cc_command(config, system_prompt_file=PROMPT)
-        return run_agent_vm(
-            cmd, target=target, prompt=prompt, system_prompt=config.system_prompt,
-            timeout=config.timeout_s, output=output, context_dirs=context_dirs,
-            env=env, caller_label=caller_label, events_output=events_output,
-            proxy_hosts=proxy_hosts_for_cc_dispatch(credential_mode=mode, guest=True),
-            dispatcher=creds.child_socket if creds else None, recheck=recheck,
-        )
+        child = creds.child_socket if creds else None
+        hosts = [] if mandatory else proxy_hosts_for_cc_dispatch(credential_mode=mode, guest=True)
+        with credentials.admitted(child, env) if mandatory and child else nullcontext():
+            return run_agent_vm(
+                cmd, target=target, prompt=prompt, system_prompt=config.system_prompt,
+                timeout=config.timeout_s, output=output, context_dirs=context_dirs,
+                env=env, caller_label=caller_label, events_output=events_output,
+                proxy_hosts=hosts, dispatcher=child, recheck=recheck,
+            )
     finally:
         if creds is not None:
             try:

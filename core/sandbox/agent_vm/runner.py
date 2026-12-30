@@ -21,6 +21,7 @@ from core.sandbox.errors import AgentVMExecutionError, SandboxSetupError
 from core.security.mac_key import _guard_key_launch, existing_key_launch_exclusions
 from core.source.streams import owned_fd
 
+from . import credentials
 from . import protocol as wire
 from .cancellation import current_batch
 from .transfer import Result, check_identity, open_root, prepare_checklists, protected_objects, snapshot
@@ -173,6 +174,7 @@ def run_agent_vm(
     refuse_unsupported_original_journal_execution()
     if not cmd or cmd[0] != wire.AGENT or not math.isfinite(timeout) or timeout <= 0:
         raise SandboxSetupError("Invalid agent VM command or timeout")
+    env = credentials.checked_environment(dispatcher, env, proxy_hosts)
     batch = current_batch()
     if batch:
         batch.check()
