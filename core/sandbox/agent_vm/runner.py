@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 from core.config.agent_vm import AgentVM
-from core.sandbox.errors import SandboxSetupError
+from core.sandbox.errors import AgentVMExecutionError, SandboxSetupError
 from core.security.mac_key import _guard_key_launch, existing_key_launch_exclusions
 from core.source.streams import owned_fd
 
@@ -273,10 +273,16 @@ def run_agent_vm(
     except (OSError, ValueError, RuntimeError, wire.ProtocolError) as exc:
         # Do not interpolate hostile paths, guest bytes or credentials.
         if batch and batch.failure is not None:
-            raise OSError("Agent VM cancelled with its review batch") from exc
+            raise AgentVMExecutionError(
+                "Agent VM cancelled with its review batch",
+                stdout=bytes(result.stdout) if committed and result else b"",
+            ) from exc
         detail = str(exc) if isinstance(exc, wire.ProtocolError) else type(exc).__name__
         if committed:
-            raise OSError(f"Agent VM execution or report transfer failed ({detail})") from exc
+            raise AgentVMExecutionError(
+                f"Agent VM execution or report transfer failed ({detail})",
+                stdout=bytes(result.stdout) if result else b"",
+            ) from exc
         raise SandboxSetupError(f"Agent VM setup failed ({detail})", _SETUP) from exc
     finally:
         if events and evidence:

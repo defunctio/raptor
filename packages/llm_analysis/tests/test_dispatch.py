@@ -2172,7 +2172,7 @@ class TestAbortStragglerSweep:
         def flush(self):
             return self._inner.flush()
 
-    def _run_abort_scenario(self, straggler_outcome):
+    def _run_abort_scenario(self, straggler_outcome, *, tracker=None):
         """Drive the only model dead in 3 failures with a 4th call in
         flight; ``straggler_outcome(prompt)`` decides how call 4
         completes. Returns (results, calls, drained_failure_count,
@@ -2206,7 +2206,7 @@ class TestAbortStragglerSweep:
                 dispatch_fn=mock_fn,
                 role_resolution={"analysis_models": [model]},
                 prior_results={},
-                cost_tracker=CostTracker(0),
+                cost_tracker=tracker if tracker is not None else CostTracker(0),
                 max_parallel=1,
             )
         finally:
@@ -2222,6 +2222,45 @@ class TestAbortStragglerSweep:
         assert len(calls) == 4
         assert len(results) == 4
         return results, calls, drained, telemetry
+
+    @pytest.mark.parametrize("stop", ["budget", "setup", "interrupt"])
+    def test_terminal_error_during_final_join_is_propagated(self, monkeypatch, stop):
+        from concurrent.futures import ThreadPoolExecutor
+
+        from core.llm.budget_errors import LLMBudgetExceededError
+        from core.sandbox.errors import SandboxSetupError
+        from core.security.prompt_telemetry import defense_telemetry
+
+        error = {"budget": LLMBudgetExceededError("run limit"),
+                 "setup": SandboxSetupError("VM unavailable"),
+                 "interrupt": KeyboardInterrupt()}[stop]
+        joining = threading.Event()
+
+        class Pool(ThreadPoolExecutor):
+            def shutdown(self, wait=True, **kwargs):
+                if wait and not joining.is_set():
+                    joining.set()
+                    if stop == "interrupt":
+                        raise error
+                return super().shutdown(wait=wait, **kwargs)
+
+        def review(prompt):
+            assert joining.wait(5)
+            if stop == "interrupt":
+                return DispatchResult({"error": "cancelled"}, cost=0.25, tokens=11)
+            raise error
+
+        monkeypatch.setattr("packages.llm_analysis.dispatch.ThreadPoolExecutor", Pool)
+        tracker = CostTracker(0)
+        try:
+            with pytest.raises(type(error)) as caught:
+                self._run_abort_scenario(review, tracker=tracker)
+            assert caught.value is error
+            if stop == "interrupt":
+                assert tracker.total_cost == 0.25
+                assert tracker.get_summary()["total_tokens"] == 11
+        finally:
+            defense_telemetry.reset()
 
     @pytest.mark.parametrize("failed", [True, False])
     def test_abort_straggler_preserves_proxy_settlement(self, failed):
