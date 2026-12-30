@@ -1231,6 +1231,7 @@ class _TokenRecord:
     reserved_usd: float = 0.0              # in-flight request reservations
     model_allowlist: frozenset | None = None   # normalized ids; None = any
     unpriced_requests: int = 0             # usage seen but model unpriced
+    unscanned_requests: int = 0            # missing or incomplete usage
     last_model: str | None = None
     requests_in_flight: int = 0            # admitted, including zero-reserve calls
 
@@ -1346,6 +1347,7 @@ class _UsageScanner:
         self._head = bytearray()
         self._tail = bytearray()
         self.truncated = False
+        self.expects_usage = True
         self._content_type: str | None = None
 
     def set_content_type(self, value: str | None) -> None:
@@ -1948,6 +1950,7 @@ class LLMDispatcher:
                 "requests_made": rec.requests_made,
                 "requests_in_flight": rec.requests_in_flight,
                 "unpriced_requests": rec.unpriced_requests,
+                "unscanned_requests": rec.unscanned_requests,
                 "last_model": rec.last_model,
                 "expires_at": rec.expires_at,
             }
@@ -2159,11 +2162,16 @@ class LLMDispatcher:
         # a free call — it must be loud, or an oversize response is a
         # silent spend-cap bypass.
         unscanned = scanner.truncated and not saw_usage
+        # A partial SSE start can be priced, yet still omit the final
+        # output count. A clean HTTP EOF alone cannot prove completion.
+        incomplete = scanner.expects_usage and (aborted or usage.get("usage_complete") is not True)
         with self._tokens_lock:
             if cost:
                 rec.spent_usd += cost
             if saw_usage and not priced:
                 rec.unpriced_requests += 1
+            if unscanned or scan_failed or incomplete:
+                rec.unscanned_requests += 1
             if usage.get("model"):
                 rec.last_model = usage["model"]
         if saw_usage and not priced:
@@ -2201,6 +2209,7 @@ class LLMDispatcher:
                 "output_tokens": usage["output_tokens"],
                 "priced": priced,
                 "unscanned_response": unscanned,
+                "incomplete_usage": incomplete,
                 "scan_failed": scan_failed,
                 "usage_scan_tier": usage.get("usage_scan_tier"),
             },
@@ -3217,6 +3226,7 @@ def _make_request_handler(
                     )
                     return
                 scanner = _UsageScanner()
+                scanner.expects_usage = not _is_cost_free_endpoint(upstream_path)
                 # REPLACE the client's accept-encoding, all case
                 # variants — dict-assigning only the canonical
                 # spelling left e.g. undici's lowercase
@@ -3371,6 +3381,8 @@ def _make_request_handler(
                     on_retry=_note_stale_retry,
                 ) as up:
                     watcher.attach_response(up)
+                    if scanner is not None and not 200 <= up.status_code < 300:
+                        scanner.expects_usage = False
                     if watcher.worker_gone.is_set():
                         # The worker left during the head dwell. The
                         # watcher could not interrupt the blocked

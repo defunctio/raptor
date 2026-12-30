@@ -99,16 +99,10 @@ def _is_sse(head: str, tail: str, content_type: "str | None") -> bool:
     return False
 
 
-def _merge_event(obj: dict, out: dict) -> None:
-    etype = obj.get("type")
-    if etype == "message_start":
-        message = obj.get("message")
-        if isinstance(message, dict):
-            if isinstance(message.get("model"), str):
-                out["model"] = message["model"]
-            _merge_usage(message.get("usage"), out)
-    elif etype == "message_delta":
-        _merge_usage(obj.get("usage"), out)
+def _has_counts(usage: object, *keys: str) -> bool:
+    return isinstance(usage, dict) and all(
+        type(usage.get(key)) is int and usage[key] >= 0 for key in keys
+    )
 
 
 def _merge_usage(usage: object, out: dict) -> None:
@@ -136,8 +130,8 @@ def scan_usage(
     content_type: "str | None",
 ) -> dict:
     """Return ``{model, input_tokens, output_tokens,
-    cache_read_tokens, cache_creation_tokens}`` (zeros / None when
-    the body carried no usage).
+    cache_read_tokens, cache_creation_tokens, usage_complete}``. Preserve
+    partial counts even when the final usage is missing.
 
     ``head``/``tail`` are the bounded windows the relay retained
     (tail only fills once the head cap is exceeded); ``truncated``
@@ -150,14 +144,19 @@ def scan_usage(
     """
     out: dict = {
         "model": None,
+        "usage_complete": False,
         "input_tokens": 0,
         "output_tokens": 0,
         "cache_read_tokens": 0,
         "cache_creation_tokens": 0,
     }
+    # Contiguous windows may split a UTF-8 character or an event line.
+    if not truncated and tail:
+        head, tail = head + tail, b""
     head_text = head.decode("utf-8", "replace")
     tail_text = tail.decode("utf-8", "replace")
     if _is_sse(head_text, tail_text, content_type):
+        started = final = False
         for text in (head_text, tail_text):
             for line in text.splitlines():
                 line = line.strip()
@@ -169,7 +168,21 @@ def scan_usage(
                     continue
                 if not isinstance(obj, dict):
                     continue
-                _merge_event(obj, out)
+                event = obj.get("type")
+                message = obj.get("message")
+                if event == "message_start" and isinstance(message, dict):
+                    if isinstance(message.get("model"), str):
+                        out["model"] = message["model"]
+                    _merge_usage(message.get("usage"), out)
+                    started = _has_counts(message.get("usage"), "input_tokens")
+                    final = out["usage_complete"] = False
+                elif event == "message_delta":
+                    _merge_usage(obj.get("usage"), out)
+                    final = started and _has_counts(obj.get("usage"), "output_tokens")
+                elif event == "message_stop":
+                    out["usage_complete"] = final
+                elif event == "error":
+                    return out
         return out
     # Non-streamed JSON body.
     if not truncated:
@@ -181,6 +194,7 @@ def scan_usage(
             if isinstance(obj.get("model"), str):
                 out["model"] = obj["model"]
             _merge_usage(obj.get("usage"), out)
+            out["usage_complete"] = _has_counts(obj.get("usage"), "input_tokens", "output_tokens")
         return out
     # Truncated non-SSE body: the middle is gone, so a full parse
     # is impossible — but Anthropic Messages JSON carries its
@@ -188,7 +202,9 @@ def scan_usage(
     # Recover it there so an oversize response still books its
     # real cost instead of $0 (the caller warns loudly when even
     # this fails — see ``_book_child_usage``).
-    _merge_usage(_usage_object_from_text(tail_text), out)
+    usage = _usage_object_from_text(tail_text)
+    _merge_usage(usage, out)
+    out["usage_complete"] = _has_counts(usage, "input_tokens", "output_tokens")
     model = _model_id_from_text(head_text) or _model_id_from_text(tail_text)
     if model:
         out["model"] = model
