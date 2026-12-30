@@ -163,6 +163,10 @@ all returned text and reports as untrusted.
 
 ## Offline acceptance check
 
+The probe uses a synthetic CLI. For a separately approved production
+check, see the [manual provider checklist](agent-vm-provider-check.md).
+Its worksheet tool runs offline and cannot start a VM or contact a provider.
+
 ### Trusted native acceptance
 
 Use a fresh, disposable, single-user host for each platform. Review the
