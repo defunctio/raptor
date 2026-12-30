@@ -163,6 +163,53 @@ all returned text and reports as untrusted.
 
 ## Offline acceptance check
 
+### Trusted native acceptance
+
+Use a fresh, disposable, single-user host for each platform. Review the
+revision first and obtain its full 40-character commit ID independently.
+Check out that exact revision on the disposable host. Never run public PR
+code on a privileged runner. The command refuses GitHub Actions jobs,
+including PR events. No workflow schedules this check. The commit argument
+detects accidental drift. It cannot establish that the code itself is safe.
+
+Use a clean checkout, a trusted local Docker Buildx builder, a matching
+system QEMU and the project's locked development environment
+(`uv sync --frozen --group dev`). Start without provider credentials or
+private source files on the runner. Allow package downloads for the build
+or use a trusted warm cache. Guest checks need no model or provider account.
+On macOS run natively, outside Rosetta. On Linux grant the runner access
+to KVM. Set `REVIEWED_COMMIT` to the previously verified SHA, then run
+the same command on both hosts.
+
+```sh
+.venv/bin/python -I -B vm/agent/acceptance.py --trusted-commit "$REVIEWED_COMMIT"
+```
+
+This builds a full native-architecture protocol v4 probe in a private
+temporary directory and runs nine disposable guests. The tests verify three
+inventory layouts, file isolation, a denied connection, skill dispatch,
+per-finding review, build advice, timeout and batch interruption. The
+synthetic CLI exercises each route without a model request. The launcher
+selects a single accelerator with no fallback. A successful probe handshake
+confirms the boot. Each test waits for the supervisor and checks that its
+private process group has no surviving members.
+
+Only share the one-line JSON summary on the tracking issue. Keep the image,
+temporary files, console logs and raw test reports private. Destroy the
+runner after the check. Exit 0 requires every case to pass and zero
+surviving guest groups. Exit 1 means a failed build, check or evidence
+collection. Exit 2 indicates an unavailable prerequisite for a valid
+invocation. Exit 3 refuses an unverified checkout or a changed revision.
+Unknown cleanup evidence is `null`. Skipped cases cannot pass.
+
+For a separate software-emulation result, append `--emulated`. In this
+mode only, `--tcg-qemu /absolute/path/to/qemu-system-ARCH` can select a
+trusted local test executable. A TCG pass supplies no KVM or HVF evidence.
+Record each native platform as outstanding until its own summary reports
+the matching accelerator and tested revision.
+
+### Individual probe tests
+
 Build the separate probe image to exercise a real boot, read restrictions,
 the inventory reader and writer, a local echo service, a denied proxy request,
 batch interruption and timeout cleanup. This
