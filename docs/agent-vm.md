@@ -258,6 +258,41 @@ through teardown even if the worker dies. The kernel releases the lock
 on last close and the next caller removes abandoned markers. Completed
 jobs expose `vm_queue_seconds` and `vm_slot_limit` in `sandbox_info`.
 
+## Delegation records
+
+Pass a fresh `AgentSpend` as `ledger` to `run_cc_agent` for each call.
+After return or a handled exception, `ledger.vm_record` is a version 1
+host record. It lives only in the caller's memory. Drop the reference
+after use. A killed caller may leave no record. Dispatcher recovery has
+its own private journal and retention rules.
+
+The record identifies the runtime contract, wire protocol, accelerator,
+credential policy, slot limit, declared image revision and, for a verified
+release, the SHA-256 of the signed manifest covering the image and tools.
+The revision alone is an unsigned claim. An absent revision means the
+image had no declaration. Keep the corresponding checkout and approved
+artifacts to reconstruct the environment. Provider decisions and exact
+responses cannot be reproduced from this evidence.
+
+The private input digest covers the ordered snapshot body frames with
+8-byte big-endian lengths after the guest acknowledges the snapshot.
+It omits file headers, paths, timestamps, command arguments, environment
+and prompts. Treat this digest as private because it permits comparisons
+against known inputs. Byte totals count sent file bodies and accepted
+stdout, stderr and report bodies. Network traffic and framing are excluded.
+Phase durations use the host monotonic clock in nanoseconds. Cleanup stays
+unconfirmed unless the supervisor exits successfully. Settlement records
+the state at return. Use the separate recovery command for later updates.
+
+Use `core.sandbox.agent_vm.records.export(ledger.vm_record)` to produce
+the redacted subset, also available on a completed delegation as
+`result.sandbox_info["vm_record"]`. It excludes hashes, revision, paths,
+job IDs and free text. Neither view includes the original prompts, files,
+responses or tokens. Review sizes and timings before sharing. If retained,
+write only the subset to a private file (mode 0600 in a 0700 directory)
+and delete it when the investigation ends. The host creates no record
+files automatically.
+
 ## Data and limits
 
 - The guest runs the CLI as UID 1000 with no supplementary groups and

@@ -16,7 +16,7 @@ from pathlib import Path
 from core.llm.cc_adapter import CCDispatchConfig
 from core.llm.budget_errors import LLMBudgetExceededError
 from core.llm.dispatcher import vm_settlement
-from core.sandbox.agent_vm import credentials
+from core.sandbox.agent_vm import credentials, records
 from core.sandbox.agent_vm.protocol import AGENT as GUEST_AGENT
 from core.sandbox.agent_vm.protocol import PORT, PROMPT
 from core.sandbox.agent_vm.protocol import RAPTOR as GUEST_RAPTOR
@@ -80,6 +80,7 @@ class AgentSpend:
     dispatcher_usd: float = 0.0
     settlement: str | None = None
     job: str | None = None
+    vm_record: dict | None = field(default=None, repr=False)
 
     def reconcile(self, reported_usd: float = 0.0) -> float:
         from core.llm.dispatcher.client import reconcile_child_spend
@@ -309,6 +310,7 @@ def _mandatory_env(creds: _CCProxyCredentials, *, skill: bool) -> dict[str, str]
     return env
 
 
+@records.capture
 def run_cc_agent(
     config: CCDispatchConfig, *, prompt: str, target: Path, caller_label: str,
     recheck: Callable[[], bool], output: Path | None = None,
@@ -329,6 +331,9 @@ def run_cc_agent(
     # configuration change since the orchestrator selected its provider.
     require_migrated()
     mandatory = credentials.required()
+    trace = records.current()
+    if trace:
+        trace.policy = "dispatcher-only" if mandatory else "allow-standalone"
     mode = "proxy" if mandatory else _cc_credential_mode()
     creds = None
     booking = None
@@ -366,6 +371,8 @@ def run_cc_agent(
         # file, in RAM. Neither prompt goes on the hypervisor command line.
         cmd = build_cc_command(config, system_prompt_file=PROMPT)
         child = creds.child_socket if creds else None
+        if trace:
+            trace.settlement = "unavailable" if child else "standalone"
         hosts = [] if mandatory else proxy_hosts_for_cc_dispatch(credential_mode=mode, guest=True)
         with credentials.admitted(child, env) if mandatory and child else nullcontext():
             return run_agent_vm(
@@ -375,6 +382,8 @@ def run_cc_agent(
                 proxy_hosts=hosts, dispatcher=child, recheck=recheck,
             )
     finally:
+        if trace:
+            trace.move("settling")
         with recovery:
             if creds is not None:
                 try:
@@ -384,6 +393,8 @@ def run_cc_agent(
                         ledger.settlement = booked.settlement
                     if booking is not None:
                         booking.finish(booked.dispatcher_usd, booked.settlement or "unavailable")
+                    if trace:
+                        trace.settlement = booked.settlement or "unavailable"
                 except LLMBudgetExceededError:
                     if ledger is not None:
                         ledger.settlement = "unavailable"

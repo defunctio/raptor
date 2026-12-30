@@ -48,6 +48,7 @@ class AgentVM:
     machine: str
     accelerator: str
     seal: agent_vm_trust.ImageSeal | None = field(default=None, repr=False)
+    revision: str | None = None
 
     def check_seal(self) -> None:
         if self.seal is not None:
@@ -132,6 +133,10 @@ class AgentVM:
 
     @staticmethod
     def image_protocol(directory: Path, machine: str) -> bool:
+        return AgentVM.image_revision(directory, machine) is not None
+
+    @staticmethod
+    def image_revision(directory: Path, machine: str) -> str | None:
         """Check the builder declaration when present. Always handshake at boot."""
         from core.sandbox.agent_vm.protocol import VERSION
 
@@ -139,7 +144,7 @@ class AgentVM:
         try:
             info = path.lstat()
         except FileNotFoundError:
-            return False  # Older builds can only be checked by handshake.
+            return None  # Older builds can only be checked by handshake.
         if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid())
                 or info.st_mode & 0o022 or info.st_nlink != 1 or not 0 < info.st_size <= 4096):
             raise ValueError("unsafe agent VM declaration")
@@ -158,12 +163,12 @@ class AgentVM:
                 or not isinstance(doc.get("revision"), str)
                 or not re.fullmatch("[a-f0-9]{40}", doc["revision"])):
             raise ValueError("agent VM declaration incompatible with this host or protocol")
-        return True
+        return str(doc["revision"])
 
     @classmethod
     def discover(cls) -> AgentVM:
         qemu, machine, accelerator = cls.host_hypervisor()
         kernel, initrd = cls.image_files()
-        cls.image_protocol(kernel.parent, machine)
+        revision = cls.image_revision(kernel.parent, machine)
         seal = agent_vm_trust.verify(kernel.parent, machine)
-        return cls(qemu, kernel, initrd, machine, accelerator, seal)
+        return cls(qemu, kernel, initrd, machine, accelerator, seal, seal.revision if seal else revision)
