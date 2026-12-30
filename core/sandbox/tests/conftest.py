@@ -15,6 +15,17 @@ import pytest
 
 
 @pytest.fixture
+def vm_capacity(tmp_path, monkeypatch):
+    """Give synthetic launches a private one-slot queue, even on tiny CI hosts."""
+    from core.sandbox.agent_vm import capacity
+
+    monkeypatch.setattr(capacity, "_ROOT", tmp_path)
+    monkeypatch.setattr(capacity, "_resources", lambda: (4, 8192))
+    monkeypatch.delenv(capacity.MAX_GUESTS, raising=False)
+    return tmp_path / f".raptor-vm-capacity-{os.geteuid()}"
+
+
+@pytest.fixture
 def short_sock_dir():
     """A directory short enough that AF_UNIX socket paths fit sun_path.
 

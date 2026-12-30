@@ -226,11 +226,42 @@ AGENT_VM_TEST_IMAGE="$probe" .venv/bin/python -I -B -m pytest -p no:cacheprovide
 Point `probe` at a private directory built with `vm/agent/build --probe`.
 Use `AGENT_VM_TEST_ACCEL=tcg` only for a separate emulation check.
 
+## Guest capacity
+
+The host reserves one slot before starting a guest, including a readiness
+probe. Each slot accounts for 2 vCPUs, 3072 MiB of guest RAM and 512 MiB
+of QEMU overhead. RAPTOR leaves one logical CPU and 1024 MiB for the host.
+The ceiling is the smaller of the CPU and memory limits, rounded down.
+For example, 8 logical CPUs and 8192 MiB allow two guests. A host with
+fewer than 3 logical CPUs or 4608 MiB cannot admit a guest.
+
+Set `RAPTOR_CC_VM_MAX_GUESTS` to an integer from 1 to 256 in the operator
+environment to lower the automatic ceiling. An empty or invalid setting
+blocks launch. The doctor's JSON field `vm_slot_limit` reports the local
+ceiling, including CPU affinity and visible Linux cgroup v2 limits. It
+doesn't measure current availability. This is admission accounting for
+fixed-size guests. Choose a lower ceiling on hosts with other heavy
+workloads or resource limits the process cannot see.
+
+Callers under one effective user sharing the same local `/tmp` coordinate
+through private, empty lock files. Separate accounts and private mount
+namespaces need their own budgets. Keep the queue directory in place
+while jobs run. No project paths, prompts, credentials or process IDs
+are written there. The operator and local filesystem must be trusted.
+
+Up to 256 requests wait in registration order. Waiting consumes queue
+space and counts against the job deadline. A full queue or unsafe queue
+directory blocks admission. A stricter ceiling on an active caller also
+limits new admissions until it exits. Review cancellation interrupts the
+wait before a route or guest is opened. The VM supervisor holds the slot
+through teardown even if the worker dies. The kernel releases the lock
+on last close and the next caller removes abandoned markers. Completed
+jobs expose `vm_queue_seconds` and `vm_slot_limit` in `sandbox_info`.
+
 ## Data and limits
 
 - The guest runs the CLI as UID 1000 with no supplementary groups and
-  `no_new_privs`. Each job gets 2 virtual CPUs and 3 GiB of RAM. Budget
-  memory for concurrent jobs. The call timeout includes startup and transfer.
+  `no_new_privs`. The call timeout includes queueing, startup and transfer.
   Production waits at most 60 seconds for the guest handshake, subject to
   the call's remaining time.
 - A read-only snapshot preserves absolute paths and file modification times

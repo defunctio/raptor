@@ -19,7 +19,7 @@ import pytest
 from core.config import agent_vm as config
 from core.sandbox import SandboxSetupError
 from core.sandbox.agent_vm import protocol as wire
-from core.sandbox.agent_vm import runner
+from core.sandbox.agent_vm import capacity, runner
 from core.sandbox.errors import AgentVMExecutionError
 from core.testing.module_bindings import patch_module_attribute
 from core.testing.proxy_scope import isolated_proxy_scope
@@ -29,7 +29,7 @@ pytestmark = pytest.mark.fresh_process
 
 
 @pytest.fixture
-def image(tmp_path, monkeypatch):
+def image(tmp_path, monkeypatch, vm_capacity):
     # Some runners map the system root to an overflow UID or provision
     # group-writable workspaces. Model trusted system ancestors, retaining
     # real file types, ownership and mode checks inside our private tree.
@@ -137,9 +137,13 @@ def test_vm_process_is_closed_on_interrupt_without_inheriting_host(image, monkey
     monkeypatch.setattr(runner, "subprocess", SimpleNamespace(
         Popen=spawn, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE,
     ))
-    with pytest.raises(KeyboardInterrupt), runner._boot(vm) as sock:
+    with (pytest.raises(KeyboardInterrupt), capacity.reserve(time.monotonic() + 5),
+          runner._boot(vm) as sock):
         assert sock.fileno() >= 0
+        assert spawn.call_args.kwargs["pass_fds"] == capacity.supervisor_fds()
+        assert len(capacity.supervisor_fds()) == 1
         raise KeyboardInterrupt
+    assert not capacity.supervisor_fds()
     args, kwargs = spawn.call_args
     cmd, = args
     assert cmd[:4] == [sys.executable, "-I", "-S", "-B"]
@@ -158,7 +162,7 @@ def test_vm_process_is_closed_on_interrupt_without_inheriting_host(image, monkey
 
 
 @pytest.mark.parametrize("group", [True, False])
-def test_forced_worker_death_stops_unresponsive_machine(tmp_path, group):
+def test_forced_worker_death_stops_unresponsive_machine(tmp_path, group, vm_capacity):
     # The stand-in holds a kernel lock and ignores channel EOF. A released
     # lock proves that the machine actually exited, even on a host whose
     # init does not reap orphan zombies promptly.
@@ -170,10 +174,14 @@ with open(sys.argv[1], "rb") as lease:
     time.sleep(15)
 """
     worker = """
-import sys, time
-from core.sandbox.agent_vm import runner
+import os, sys, time
+from pathlib import Path
+from core.sandbox.agent_vm import capacity, runner
+capacity._ROOT = Path(sys.argv[-1]).parent
+capacity._resources = lambda: (4, 8192)
+os.environ.pop(capacity.MAX_GUESTS, None)
 runner._command = lambda vm: [sys.executable, "-I", "-S", "-c", *sys.argv[1:]]
-with runner._boot(None) as channel:
+with capacity.reserve(time.monotonic() + 10), runner._boot(None) as channel:
     channel.settimeout(10)
     assert channel.recv(1) == b"!"
     print("ready", flush=True)
@@ -187,6 +195,8 @@ with runner._boot(None) as channel:
         try:
             assert select.select([owner.stdout], [], [], 15)[0]
             assert owner.stdout.readline() == b"ready\n"
+            with pytest.raises(TimeoutError), capacity.reserve(time.monotonic() + 0.1):
+                pytest.fail("second caller acquired the occupied slot")
             with pytest.raises(BlockingIOError):
                 fcntl.flock(observer, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if group:
@@ -203,6 +213,8 @@ with runner._boot(None) as channel:
                     if time.monotonic() >= deadline:
                         pytest.fail("machine survived forced worker termination")
                     time.sleep(0.02)
+            with capacity.reserve(deadline) as recovered:
+                assert recovered.slots == 1
         finally:
             if owner.poll() is None:
                 owner.kill()
@@ -311,6 +323,7 @@ def test_handshake_and_captured_streams(machine):
     assert machine.stopped and proc.returncode == 0
     assert proc.stdout == "\ufffd" and proc.stderr == "message"
     assert proc.sandbox_info["backend"] == "vm"
+    assert proc.sandbox_info["vm_slot_limit"] == 1 and proc.sandbox_info["vm_queue_seconds"] >= 0
     assert (machine.output / "report.md").read_bytes() == b"ok"
     assert [tag for tag, data in machine.received] == [b"J", b"F", b"B", b"F", b"G"]
     job = json.loads(machine.received[0][1])
@@ -472,6 +485,13 @@ def test_wrong_handshake_gets_no_job(machine, version):
     with pytest.raises(SandboxSetupError, match="handshake"):
         machine.run(wire.frame(b"V", version))
     assert machine.stopped and not machine.received
+
+
+def test_queue_timeout_precedes_boot_and_route_registration(machine, monkeypatch):
+    monkeypatch.setattr(runner, "_route", lambda *args: pytest.fail("queued job bound a route"))
+    with capacity.reserve(time.monotonic() + 5), pytest.raises(subprocess.TimeoutExpired):
+        machine.run(_READY + _DONE, timeout=0.25)
+    assert not machine.stopped and not machine.received
 
 
 def test_boot_timeout_never_sends_job_or_misreports_call_deadline(machine, monkeypatch):

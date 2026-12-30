@@ -25,7 +25,7 @@ VM = config.AgentVM
 
 
 @pytest.fixture
-def ready(tmp_path, monkeypatch):
+def ready(tmp_path, monkeypatch, vm_capacity):
     image = tmp_path / "private-fixture"
     image.mkdir(mode=0o700)
     for name in ("vmlinuz", "initramfs.cpio.gz"):
@@ -67,6 +67,15 @@ def test_static_check_does_not_boot_or_expose_values(ready, monkeypatch, capsys)
     assert result["status"] == "static_checks_passed" and result["boot"] == "not_requested"
     assert result["checks"]["protocol"] == "declared"
     assert result["credential_route"] == "standalone"
+    assert result["vm_slot_limit"] == 1
+
+
+def test_probe_refuses_invalid_capacity_before_boot(ready, monkeypatch):
+    monkeypatch.setenv("RAPTOR_CC_VM_MAX_GUESTS", "")
+    monkeypatch.setattr(runner, "check_guest_boot", lambda: pytest.fail("unexpected boot"))
+    result = doctor.diagnose(probe=True)
+    assert result["status"] == "blocked" and result["checks"]["capacity"] == "blocked"
+    assert result["vm_slot_limit"] == 0 and result["boot"] == "blocked"
 
 
 @pytest.mark.parametrize("reason,check", [

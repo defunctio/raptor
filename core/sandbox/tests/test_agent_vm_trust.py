@@ -71,7 +71,7 @@ def _release(root, revision, key, *, namespace=trust.NAMESPACE, arch="x86_64"):
 
 
 @pytest.fixture
-def release(tmp_path, monkeypatch, keys):
+def release(tmp_path, monkeypatch, keys, vm_capacity):
     image = _release(tmp_path / "release-a", "a", keys[0])
     signers = tmp_path / "authorized"
     _authorize(signers, keys[0])

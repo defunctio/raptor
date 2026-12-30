@@ -21,7 +21,7 @@ from core.sandbox.errors import AgentVMExecutionError, SandboxSetupError
 from core.security.mac_key import _guard_key_launch, existing_key_launch_exclusions
 from core.source.streams import owned_fd
 
-from . import credentials
+from . import capacity, credentials
 from . import protocol as wire
 from .cancellation import current_batch
 from .transfer import Result, check_identity, open_root, prepare_checklists, protected_objects, snapshot
@@ -43,6 +43,7 @@ def check_agent_vm_available() -> bool:
     """Check admission, including any required signatures. Always handshake at launch."""
     try:
         _runtime()
+        capacity.limit()
     except SandboxSetupError:
         return False
     return True
@@ -56,7 +57,7 @@ def _command(vm: AgentVM) -> list[str]:
         str(vm.qemu), "-no-user-config", "-nodefaults", "-no-reboot",
         "-machine", f"{vm.machine},dump-guest-core=off", "-accel", vm.accelerator,
         "-cpu", "max" if vm.accelerator == "tcg" else "host",
-        "-m", "3072", "-smp", "2",
+        "-m", str(capacity.GUEST_MIB), "-smp", str(capacity.VCPUS),
         "-display", "none", "-monitor", "none", "-serial", "none", "-nic", "none",
         "-kernel", str(vm.kernel), "-initrd", str(vm.initrd),
         "-append", "quiet panic=1 rdinit=/init",
@@ -75,6 +76,7 @@ def _boot(vm: AgentVM) -> Iterator[socket.socket]:
         proc = subprocess.Popen(
             [sys.executable, "-I", "-S", "-B", str(supervisor), str(os.getpid()), *_command(vm)],
             cwd="/", close_fds=True, start_new_session=True,
+            pass_fds=capacity.supervisor_fds(),
             env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LANG": "C"},
             stdin=subprocess.PIPE, stdout=child.fileno(), stderr=subprocess.DEVNULL,
         )
@@ -159,12 +161,19 @@ def _expect(sock: socket.socket, deadline: float, data: bytes) -> None:
         data = data[len(packet):]
 
 
-@_guard_key_launch
 def check_guest_boot() -> None:
     """Accept the production greeting and tear down before sending a single frame."""
+    deadline = time.monotonic() + _BOOT_TIMEOUT_S
+    with capacity.reserve(deadline):
+        _probe(deadline)
+
+
+@_guard_key_launch
+def _probe(deadline: float) -> None:
     vm = _runtime()
+    wire.remaining(deadline)
     with _boot(vm) as sock:
-        _expect(sock, time.monotonic() + _BOOT_TIMEOUT_S, wire.frame(b"V", wire.VERSION))
+        _expect(sock, deadline, wire.frame(b"V", wire.VERSION))
         vm.check_seal()
 
 
@@ -295,7 +304,8 @@ def run_agent_vm(
                     check_identity(os.fstat(roots[output]), protected_objects([output]))
                     result.publish(roots[output])
 
-            launch()
+            with capacity.reserve(deadline, batch.check if batch else None) as reservation:
+                launch()
     except TimeoutError as exc:
         raise subprocess.TimeoutExpired(
             cmd, timeout, output=bytes(result.stdout) if result else b"",
@@ -326,6 +336,7 @@ def run_agent_vm(
     )
     completed.sandbox_info = {  # type: ignore[attr-defined]
         "backend": "vm", "accelerator": vm.accelerator, "proxy_events": events,
+        "vm_slot_limit": reservation.slots, "vm_queue_seconds": reservation.queue_seconds,
         "proxy_enforcement": "dispatcher" if dispatcher else "vm",
     }
     return completed

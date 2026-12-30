@@ -17,7 +17,7 @@ from core.config.agent_vm import AgentVM
 from core.llm import cc_agent
 from core.llm.cc_adapter import cc_transport_disabled
 from core.llm.litellm_migration import migration_required
-from core.sandbox.agent_vm import credentials, protocol, runner
+from core.sandbox.agent_vm import capacity, credentials, protocol, runner
 from core.sandbox.errors import SandboxSetupError
 from core.security.credential_env import ANTHROPIC_FIRST_PARTY_AUTH_VARS
 
@@ -92,6 +92,14 @@ def diagnose(*, probe: bool = False) -> dict:
             hints.append("Enable KVM and grant this user read/write access to /dev/kvm."
                          if accelerator == "kvm" else "Enable HVF and install an HVF-capable signed QEMU.")
 
+    try:
+        slots = capacity.limit()
+        checks["capacity"] = "passed"
+    except SandboxSetupError:
+        slots = 0
+        checks["capacity"] = "blocked"
+        hints.append("Check RAPTOR_CC_VM_MAX_GUESTS, CPU and memory limits in docs/agent-vm.md.")
+
     checks["protocol"] = checks["signature"] = "skipped"
     try:
         kernel, _ = AgentVM.image_files()
@@ -146,7 +154,7 @@ def diagnose(*, probe: bool = False) -> dict:
         # Credential readiness is independent. A boot needs no network or account.
         if checks["signature"] in ("not_required", "verified") and all(
             checks[key] in ("passed", "declared", "unverified")
-            for key in ("platform", "qemu", "accelerator", "image", "protocol")
+            for key in ("platform", "qemu", "accelerator", "capacity", "image", "protocol")
         ):
             try:
                 runner.check_guest_boot()
@@ -167,6 +175,7 @@ def diagnose(*, probe: bool = False) -> dict:
         status = "unverified"
     return {
         "schema": 1, "status": status, "architecture": arch, "accelerator": accelerator,
+        "vm_slot_limit": slots,
         "credential_policy": policy, "credential_route": route, "checks": checks, "boot": boot, "remediation": hints,
     }
 
