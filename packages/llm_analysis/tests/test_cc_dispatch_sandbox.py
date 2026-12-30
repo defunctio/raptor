@@ -112,6 +112,8 @@ def test_pending_migration_stops_direct_review_before_credentials(
     ("success", 0.1, 0.25), ("success", 0.4, 0.4), ("success", 10**400, 0.25),
     ("failed", 0.1, 0.25), ("failed", 0.4, 0.4), ("malformed", None, 0.25),
     ("timeout", None, 0.25), ("timeout", 0.4, 0.4), ("transfer", None, 0.25),
+    ("timeout", 1e307, 0.25), ("failed", 1e308, 0.25), ("success", 1e308, 0.25),
+    ("success", 2.75, 2.75),
 ])
 def test_reviewer_reconciles_metered_cost_on_all_exits(
     tmp_path, monkeypatch, outcome, reported, expected,
@@ -143,6 +145,207 @@ def test_reviewer_reconciles_metered_cost_on_all_exits(
     assert not (tmp_path / "cc-proxy-spend.json").exists()
 
 
+def test_zero_envelope_timeout_reports_unpriced_proxy_requests(tmp_path, monkeypatch):
+    from core.llm import cc_agent
+    from core.llm.dispatcher import client
+
+    monkeypatch.setenv("RAPTOR_CC_CREDENTIAL_MODE", "proxy")
+    creds = cc_agent._CCProxyCredentials("synthetic", "local-id", tmp_path / "unused", 1.0)
+    spend = {"status": "revoked", "spent_usd": 0, "requests_in_flight": 0,
+             "unpriced_requests": 1, "unscanned_requests": 0}
+    with (patch.object(cc_agent, "_setup_cc_proxy_credentials", return_value=creds),
+          patch.object(client, "child_token_spend", return_value=spend),
+          patch.object(client, "revoke_child_token", return_value={"revoked": True}),
+          patch("core.sandbox.run_agent_vm", side_effect=subprocess.TimeoutExpired([], 1))):
+        result = invoke_cc_simple("review", None, tmp_path, "ignored", tmp_path)
+    assert "timeout" in result.result["error"]
+    assert result.cost == 0 and result.proxy_settlement == "unpriced"
+
+
+@pytest.mark.parametrize("failure", ["duration", "timeout", "validation", "parse", "debug", "number"])
+def test_postprocessing_failure_preserves_paid_usage_and_pending_status(tmp_path, monkeypatch, failure):
+    from packages.llm_analysis import cc_dispatch
+
+    def fail(*args, **kwargs):
+        raise ValueError("private diagnostic")
+
+    def run(*args, ledger, **kwargs):
+        ledger.dispatcher_usd = 0.25
+        ledger.settlement = "pending"
+        data = {
+            "total_cost_usd": 0.40 if failure in ("duration", "timeout") else 0.10,
+            "modelUsage": {"fixture": {}},
+            "usage": {"input_tokens": 5, "output_tokens": 2},
+            "structured_output": {"cvss_score_estimate": 10**400 if failure == "number" else 5},
+        }
+        if failure in ("duration", "timeout"):
+            data["duration_ms"] = 10**400
+        stdout = json.dumps(data)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired([], 1, output=stdout.encode())
+        return subprocess.CompletedProcess([], int(failure == "debug"), stdout, "")
+
+    monkeypatch.setattr(cc_dispatch, "run_cc_agent", run)
+    if failure == "validation":
+        monkeypatch.setattr("core.llm.response_validation.validate_structured_response", fail)
+    elif failure == "parse":
+        monkeypatch.setattr(cc_dispatch, "parse_cc_structured", fail)
+    elif failure == "debug":
+        monkeypatch.setattr(cc_dispatch, "write_debug", fail)
+    schema = {"type": "object", "properties": {"cvss_score_estimate": {"type": ["number", "null"]}}}
+    result = invoke_cc_simple("fixture", schema, tmp_path, "unused", tmp_path)
+    assert result.cost == (0.40 if failure in ("duration", "timeout") else 0.25)
+    assert result.tokens == 7 and result.model == "fixture"
+    assert result.proxy_settlement == "pending"
+    assert "error" in result.result and "private diagnostic" not in str(result.result)
+    assert "cvss_score_estimate" not in result.result
+
+
+def test_paid_validation_failure_reaches_the_host_summary_once(tmp_path, monkeypatch):
+    from core.testing.telemetry import pin_defense_telemetry
+    from packages.llm_analysis import cc_dispatch
+    from packages.llm_analysis.dispatch import DispatchTask, dispatch_task
+    from packages.llm_analysis.orchestrator import CostTracker
+
+    class Fixture(DispatchTask):
+        def build_prompt(self, item):
+            return "fixture"
+
+        def get_schema(self, item):
+            return {"type": "object", "properties": {"label": {"type": "string"}}}
+
+    def run(*args, ledger, **kwargs):
+        ledger.dispatcher_usd = 0.25
+        ledger.settlement = "pending"
+        return subprocess.CompletedProcess([], 0, json.dumps({
+            "structured_output": {"label": "example"},
+            "total_cost_usd": 0.10, "usage": {"output_tokens": 7},
+        }), "")
+
+    def review(prompt, schema, *args):
+        return invoke_cc_simple(prompt, schema, tmp_path, "unused", tmp_path)
+
+    pin_defense_telemetry(monkeypatch)
+    monkeypatch.setattr(cc_dispatch, "run_cc_agent", run)
+    tracker = CostTracker()
+    with patch("core.llm.response_validation.validate_structured_response",
+               side_effect=RuntimeError("private diagnostic")):
+        row, = dispatch_task(Fixture(), [{"finding_id": "item"}], review, {}, {}, tracker)
+    assert "error" in row and "private diagnostic" not in str(row)
+    assert row["proxy_settlement"] == "pending" and row["cost_is_lower_bound"]
+    summary = tracker.get_summary()
+    assert summary["total_cost"] == 0.25 and summary["total_tokens"] == 7
+    assert summary["cost_is_lower_bound"] and summary["incomplete_proxy_settlements"] == {"pending": 1}
+
+
+@pytest.mark.parametrize("duration,expected", [
+    ("1e309", None), ("-1e309", None), ("NaN", None), ("1000", 1.0),
+])
+def test_nonfinite_guest_duration_does_not_lose_the_metered_report(
+    tmp_path, monkeypatch, duration, expected,
+):
+    from core.json import save_json
+    from core.testing.telemetry import pin_defense_telemetry
+    from packages.llm_analysis import cc_dispatch
+    from packages.llm_analysis.dispatch import DispatchTask, dispatch_task
+    from packages.llm_analysis.orchestrator import CostTracker
+
+    class Fixture(DispatchTask):
+        def build_prompt(self, item):
+            return "fixture"
+
+    def run(*args, ledger, **kwargs):
+        ledger.dispatcher_usd = 0.25
+        ledger.settlement = "pending"
+        stdout = ('{"result":"ok","duration_ms":' + duration +
+                  ',"total_cost_usd":0.1,"usage":{"output_tokens":7}}')
+        return subprocess.CompletedProcess([], 0, stdout, "")
+
+    def review(prompt, schema, *args):
+        return invoke_cc_simple(prompt, schema, tmp_path, "unused", tmp_path)
+
+    pin_defense_telemetry(monkeypatch)
+    monkeypatch.setattr(cc_dispatch, "run_cc_agent", run)
+    tracker = CostTracker()
+    rows = dispatch_task(Fixture(), [{"finding_id": "item"}], review, {}, {}, tracker)
+    report = tmp_path / "report.json"
+    save_json(report, {"results": rows, "orchestration": {"cost": tracker.get_summary()}})
+    saved = json.loads(report.read_bytes())
+    row, = saved["results"]
+    assert row["content"] == "ok" and row.get("duration_seconds") == expected
+    assert row["proxy_settlement"] == "pending" and row["cost_is_lower_bound"]
+    summary = saved["orchestration"]["cost"]
+    assert summary["total_cost"] == 0.25 and summary["total_tokens"] == 7
+    assert summary["cost_is_lower_bound"] and summary["incomplete_proxy_settlements"] == {"pending": 1}
+
+
+@pytest.mark.parametrize("limit,amount,percent", [
+    (1.0, 1e307, 50.0), (float("inf"), 1e308, 0.0), (1e-310, 0.1, None),
+])
+def test_interrupted_guest_charge_cannot_overflow_saved_totals(
+    tmp_path, monkeypatch, limit, amount, percent,
+):
+    from core.json import save_json
+    from core.testing.telemetry import pin_defense_telemetry
+    from packages.llm_analysis import cc_dispatch
+    from packages.llm_analysis.dispatch import DispatchTask, dispatch_task
+    from packages.llm_analysis.orchestrator import CostTracker
+
+    class Fixture(DispatchTask):
+        def build_prompt(self, item):
+            return "fixture"
+
+    def run(*args, ledger, **kwargs):
+        ledger.dispatcher_usd = 0.25
+        ledger.settlement = "pending"
+        data = {"total_cost_usd": amount, "usage": {"output_tokens": 7}}
+        raise subprocess.TimeoutExpired([], 5, output=json.dumps(data).encode())
+
+    def review(prompt, schema, *args):
+        return invoke_cc_simple(prompt, schema, tmp_path, "unused", tmp_path)
+
+    pin_defense_telemetry(monkeypatch)
+    monkeypatch.setattr(cc_dispatch, "run_cc_agent", run)
+    tracker = CostTracker(max_cost=limit)
+    items = [{"finding_id": name} for name in ("one", "two")]
+    rows = dispatch_task(Fixture(), items, review, {}, {}, tracker)
+    report = tmp_path / "report.json"
+    save_json(report, {"results": rows, "cost": tracker.get_summary()})
+    summary = json.loads(report.read_bytes())["cost"]
+    assert summary["budget_used_percent"] == percent
+    assert summary["total_cost"] == 0.5 and summary["total_tokens"] == 14
+    assert sum(summary["cost_by_model"].values()) == 0.5
+    assert summary["cost_is_lower_bound"] and summary["incomplete_proxy_settlements"] == {"pending": 2}
+    assert tracker.fraction_used > 1 if percent is None else tracker.fraction_used <= 1
+
+
+@pytest.mark.parametrize("field", ["reply", "label", "usage"])
+def test_unserializable_guest_data_cannot_block_host_accounting(tmp_path, monkeypatch, field):
+    from core.json import save_json
+    from packages.llm_analysis import cc_dispatch
+    from packages.llm_analysis.dispatch import DispatchTask
+
+    def run(*args, ledger, **kwargs):
+        ledger.dispatcher_usd = 0.25
+        ledger.settlement = "pending"
+        data = {
+            "result": {"unknown": [float("inf")]} if field == "reply" else "ok",
+            "modelUsage": {"\ud800" if field == "label" else "fixture": {}},
+            "usage": {"input_tokens": 10**100, "output_tokens": 10**100}
+                     if field == "usage" else {"output_tokens": 7},
+        }
+        return subprocess.CompletedProcess([], 0, json.dumps(data), "")
+
+    monkeypatch.setattr(cc_dispatch, "run_cc_agent", run)
+    response = invoke_cc_simple("fixture", None, tmp_path, "unused", tmp_path)
+    row = DispatchTask().process_result({}, response)
+    save_json(tmp_path / "report.json", {"row": row, "tokens": response.tokens})
+    assert response.cost == 0.25 and response.proxy_settlement == "pending"
+    assert response.tokens == (0 if field == "usage" else 7)
+    if field == "reply":
+        assert "error" in row and "content" not in row
+
+
 @pytest.mark.fresh_process
 @pytest.mark.parametrize("mode", ["env", "proxy"])
 @pytest.mark.parametrize("end", ["eof", "guest-error", "cancel"])
@@ -169,6 +372,7 @@ def test_review_keeps_usage_but_rejects_result_after_channel_loss(tmp_path, monk
     monkeypatch.setattr(client, "revoke_child_token", lambda _: {"revoked": True})
     monkeypatch.setattr(client, "child_token_spend", lambda *args, **kw: {
         "spent_usd": 0.25, "status": "revoked", "requests_in_flight": 0,
+        "unpriced_requests": 0, "unscanned_requests": 0,
     })
     launched = []
     batch = ReviewBatch()
@@ -207,6 +411,81 @@ def test_review_keeps_usage_but_rejects_result_after_channel_loss(tmp_path, monk
     assert result.cost == 0.4
     assert result.tokens == 13 and result.model == "test-model"
     assert result.proxy_settlement == ("settled" if mode == "proxy" else None)
+    assert not list(out.iterdir())
+
+
+@pytest.mark.fresh_process
+@pytest.mark.parametrize("mode", ["env", "proxy"])
+def test_stalled_supervisor_keeps_received_usage_in_batch(tmp_path, monkeypatch, mode):
+    import signal
+    import socket
+    from contextlib import ExitStack, nullcontext
+
+    from core.config.agent_vm import AgentVM
+    from core.llm import cc_agent
+    from core.llm.dispatcher import client
+    from core.sandbox.agent_vm import runner
+    from core.testing.module_bindings import patch_module_attribute
+    from core.testing.telemetry import pin_defense_telemetry
+    from packages.llm_analysis.dispatch import DispatchTask, dispatch_task
+    from packages.llm_analysis.orchestrator import CostTracker
+
+    class Fixture(DispatchTask):
+        def build_prompt(self, item):
+            return "fixture"
+
+    repo = tmp_path / "source"
+    repo.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    pin_defense_telemetry(monkeypatch)
+    monkeypatch.setenv("RAPTOR_CC_CREDENTIAL_MODE", mode)
+    vm = AgentVM(tmp_path / "qemu", tmp_path / "kernel", tmp_path / "initrd", "q35", "tcg")
+    monkeypatch.setattr(runner, "_runtime", lambda: vm)
+    monkeypatch.setattr(runner, "_route", lambda *args: nullcontext("unused"))
+    creds = cc_agent._CCProxyCredentials("synthetic", "fixture", tmp_path / "unused", 1.0)
+    monkeypatch.setattr(cc_agent, "_setup_cc_proxy_credentials", lambda *args, **kw: creds)
+    revoke = MagicMock(return_value={"revoked": True})
+    monkeypatch.setattr(client, "revoke_child_token", revoke)
+    monkeypatch.setattr(client, "child_token_spend", lambda *a, **kw: {
+        "spent_usd": 0.25, "status": "revoked", "requests_in_flight": 0,
+        "unpriced_requests": 0, "unscanned_requests": 0,
+    })
+    supervisor = MagicMock(returncode=None)
+    supervisor.wait.side_effect = [subprocess.TimeoutExpired(["supervisor"], 5), 0]
+    kill = MagicMock()
+    patch_module_attribute(monkeypatch, runner, "os", "killpg", kill)
+    responses = []
+
+    def spawn(cmd, *, stdout, **kwargs):
+        peer = stack.enter_context(socket.socket(fileno=os.dup(stdout)))
+        reply = json.dumps({
+            "result": "discard this", "total_cost_usd": 0.4, "modelUsage": {"fixture": {}},
+            "usage": {"input_tokens": 10, "output_tokens": 3},
+        }).encode()
+        peer.sendall(wire.frame(b"V", wire.VERSION) + wire.frame(b"A") +
+                     wire.frame(b"1", reply) + wire.frame(b"R", bytes(4)))
+        return supervisor
+
+    def review(prompt, schema, *args):
+        response = invoke_cc_simple(prompt, schema, repo, "unused", out, timeout=30)
+        responses.append(response)
+        return response
+
+    patch_module_attribute(monkeypatch, runner, "subprocess", "Popen", spawn)
+    tracker = CostTracker(max_cost=1.0)
+    with ExitStack() as stack:
+        dispatch_task(Fixture(), [{"finding_id": "item"}], review, {}, {}, tracker, max_parallel=1)
+    kill.assert_called_once_with(supervisor.pid, signal.SIGKILL)
+    assert supervisor.wait.call_count == 2
+    assert revoke.call_count == int(mode == "proxy")
+    summary = tracker.get_summary()
+    assert summary["total_cost"] == 0.4 and summary["total_tokens"] == 13
+    assert summary["cost_by_model"] == {"fixture": 0.4} and summary["budget_used_percent"] == 40
+    response, = responses
+    assert response.proxy_settlement == ("settled" if mode == "proxy" else None)
+    assert set(response.result) == {"error"} and "supervisor" in response.result["error"]
+    assert "discard this" not in response.result["error"]
     assert not list(out.iterdir())
 
 

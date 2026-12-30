@@ -20,6 +20,9 @@ from __future__ import annotations
 import math
 from typing import Any
 
+# Host-derived states for which even a zero-dollar booking is a lower bound.
+INCOMPLETE_SETTLEMENTS = ("pending", "unavailable", "unpriced")
+
 
 def sanitize_cost(raw: Any) -> float:
     """Return a bounded, finite, non-negative float.
@@ -46,7 +49,7 @@ def sanitize_cost(raw: Any) -> float:
         return 0.0
     try:
         as_float = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     if not math.isfinite(as_float) or as_float < 0:
         return 0.0
@@ -64,4 +67,4 @@ def sanitize_iterations(raw: Any) -> int:
     return max(raw, 0)
 
 
-__all__ = ["sanitize_cost", "sanitize_iterations"]
+__all__ = ["INCOMPLETE_SETTLEMENTS", "sanitize_cost", "sanitize_iterations"]
