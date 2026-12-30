@@ -285,3 +285,19 @@ def test_verifier_timeout_is_private_and_fails_closed(release, monkeypatch):
     with pytest.raises(SandboxSetupError) as error:
         runner._runtime()
     assert str(release.root) not in str(error.value)
+
+
+@pytest.mark.parametrize("policy", ["", "/operator/approved"])
+@pytest.mark.parametrize("explicit", [True, False])
+def test_worker_cannot_drop_or_redirect_operator_trust(monkeypatch, policy, explicit):
+    from core.config import RaptorConfig
+    from core.llm.dispatcher import spawn
+
+    monkeypatch.setenv(trust.POLICY, policy)
+    assert RaptorConfig.llm_routing_env()[trust.POLICY] == policy
+    seen = []
+    monkeypatch.setattr(spawn, "subprocess", SimpleNamespace(Popen=lambda cmd, **kw: seen.append(kw["env"])))
+    dispatcher = SimpleNamespace(allocate_worker=lambda **kw: ("unused", os.open(os.devnull, os.O_RDONLY)))
+    env = {trust.POLICY: "/job/override"} if explicit else None
+    spawn.spawn_worker(dispatcher, ["unused"], label="fixture", env=env)
+    assert seen[0][trust.POLICY] == policy

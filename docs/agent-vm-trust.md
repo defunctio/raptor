@@ -2,7 +2,9 @@
 
 Use this policy to require an approved Linux guest on a trusted host. Set
 `RAPTOR_CC_VM_TRUSTED_SIGNERS` in the operator's launch environment, outside
-project configuration. Protect that environment, the checkout, the system
+project configuration. RAPTOR carries this setting into its own LLM workers
+even when the caller supplies a reduced environment. Protect that
+environment, the checkout, the system
 OpenSSH installation, QEMU and the builder. An actor able to change the
 launcher or its environment can change policy. A signature authenticates the
 approved bytes. It cannot establish that the builder or its inputs were safe.

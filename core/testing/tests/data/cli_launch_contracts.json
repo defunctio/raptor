@@ -527,7 +527,7 @@
     "core/sandbox/tests/socket_server.py": "ea1f08384fd16cb00f2a05002b4e5a0899ed867359cf10470ee7df20875130d6",
     "core/sandbox/tests/test_agent_vm.py": "d1f0cbd99f46c0447b2b456c5fe44cc39a685960cd845475406b7a614c4faa55",
     "core/sandbox/tests/test_agent_vm_native.py": "30c638d6fe97582ece6725c69d1384241b56661613b35692a36b8e9fb45c72e7",
-    "core/sandbox/tests/test_agent_vm_trust.py": "f58a95a86bf52b55f4ffc8aa2ed65b5131924304933614ecbd5b9e1e324b2546",
+    "core/sandbox/tests/test_agent_vm_trust.py": "61ce83ade2e7674367a42cbbb73ddbdabc8b35752d828155dd2052b1ba1e580e",
     "core/sandbox/tests/test_audit_failclosed.py": "da7607dc982a91af3e5d886e116f2bb9383d88342a3d6c2c653e13856f73218e",
     "core/sandbox/tests/test_audit_propagation.py": "15d5f153af9977947299b2dc82d1c28b3e9cba94fe3750be687aa9c37f35eeb8",
     "core/sandbox/tests/test_bare_run_attribution.py": "08692ac249c3e3e459093f4cf77251fabb10b4256b002c9562c809583b7d1b2e",
