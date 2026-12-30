@@ -60,16 +60,19 @@ def _envelope_usage(stdout, stderr, ledger: AgentSpend) -> tuple[dict, float]:
             }, metadata)
     # These fields are saved outside the validated reply, including on
     # timeout. Preserve valid billing data independently of each field.
-    duration = metadata.get("duration_seconds")
-    metadata["duration_seconds"] = sanitize_cost(duration)
+    # Bound each untrusted measurement before it can overflow a batch
+    # total. Use the signed 64-bit range for seconds, dollars and tokens.
+    # A guest can legitimately report more than its requested budget.
+    # The independent dispatcher ledger is never capped here.
+    for key in ("duration_seconds", "cost_usd"):
+        value = sanitize_cost(metadata.get(key))
+        metadata[key] = value if value < 2**63 else 0.0
     model = metadata.get("analysed_by")
     if isinstance(model, str) and not model.isprintable():
         metadata["analysed_by"] = "claude-code"
     count = sanitize_iterations(metadata.get("_tokens", 0))
-    # A usage count outside signed 64-bit range cannot be a real guest
-    # measurement. Never let summing malformed counts break report encoding.
-    metadata["_tokens"] = count if count.bit_length() <= 63 else 0
-    return metadata, ledger.reconcile(metadata.get("cost_usd", 0))
+    metadata["_tokens"] = count if count < 2**63 else 0
+    return metadata, ledger.reconcile(metadata["cost_usd"])
 
 
 def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,

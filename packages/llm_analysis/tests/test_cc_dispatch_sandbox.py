@@ -112,6 +112,8 @@ def test_pending_migration_stops_direct_review_before_credentials(
     ("success", 0.1, 0.25), ("success", 0.4, 0.4), ("success", 10**400, 0.25),
     ("failed", 0.1, 0.25), ("failed", 0.4, 0.4), ("malformed", None, 0.25),
     ("timeout", None, 0.25), ("timeout", 0.4, 0.4), ("transfer", None, 0.25),
+    ("timeout", 1e307, 0.25), ("failed", 1e308, 0.25), ("success", 1e308, 0.25),
+    ("success", 2.75, 2.75),
 ])
 def test_reviewer_reconciles_metered_cost_on_all_exits(
     tmp_path, monkeypatch, outcome, reported, expected,
@@ -275,6 +277,46 @@ def test_nonfinite_guest_duration_does_not_lose_the_metered_report(
     summary = saved["orchestration"]["cost"]
     assert summary["total_cost"] == 0.25 and summary["total_tokens"] == 7
     assert summary["cost_is_lower_bound"] and summary["incomplete_proxy_settlements"] == {"pending": 1}
+
+
+@pytest.mark.parametrize("limit,amount,percent", [
+    (1.0, 1e307, 50.0), (float("inf"), 1e308, 0.0), (1e-310, 0.1, None),
+])
+def test_interrupted_guest_charge_cannot_overflow_saved_totals(
+    tmp_path, monkeypatch, limit, amount, percent,
+):
+    from core.json import save_json
+    from core.testing.telemetry import pin_defense_telemetry
+    from packages.llm_analysis import cc_dispatch
+    from packages.llm_analysis.dispatch import DispatchTask, dispatch_task
+    from packages.llm_analysis.orchestrator import CostTracker
+
+    class Fixture(DispatchTask):
+        def build_prompt(self, item):
+            return "fixture"
+
+    def run(*args, ledger, **kwargs):
+        ledger.dispatcher_usd = 0.25
+        ledger.settlement = "pending"
+        data = {"total_cost_usd": amount, "usage": {"output_tokens": 7}}
+        raise subprocess.TimeoutExpired([], 5, output=json.dumps(data).encode())
+
+    def review(prompt, schema, *args):
+        return invoke_cc_simple(prompt, schema, tmp_path, "unused", tmp_path)
+
+    pin_defense_telemetry(monkeypatch)
+    monkeypatch.setattr(cc_dispatch, "run_cc_agent", run)
+    tracker = CostTracker(max_cost=limit)
+    items = [{"finding_id": name} for name in ("one", "two")]
+    rows = dispatch_task(Fixture(), items, review, {}, {}, tracker)
+    report = tmp_path / "report.json"
+    save_json(report, {"results": rows, "cost": tracker.get_summary()})
+    summary = json.loads(report.read_bytes())["cost"]
+    assert summary["budget_used_percent"] == percent
+    assert summary["total_cost"] == 0.5 and summary["total_tokens"] == 14
+    assert sum(summary["cost_by_model"].values()) == 0.5
+    assert summary["cost_is_lower_bound"] and summary["incomplete_proxy_settlements"] == {"pending": 2}
+    assert tracker.fraction_used > 1 if percent is None else tracker.fraction_used <= 1
 
 
 @pytest.mark.parametrize("field", ["reply", "label", "usage"])
