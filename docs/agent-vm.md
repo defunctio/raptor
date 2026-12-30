@@ -75,8 +75,11 @@ host-selected Unix socket. The VM's loopback listener is private to that job.
   revokes the token before reading spend. The dispatcher waits up to five
   seconds for previously admitted requests to finish booking usage. Reviewers
   charge the larger of the dispatcher booking and the CLI's reported cost,
-  including on failures and timeouts. A `pending` or `unavailable` settlement
-  in the skill ledger or reviewer result means the total is a lower bound.
+  including on failures and timeouts. A `pending`, `unpriced` or `unavailable`
+  settlement in the skill ledger or reviewer result means the total is a
+  lower bound. An unpriced request has known usage but lacks a model price.
+  A failed usage scan makes the final amount unavailable. Workers record
+  each charge once, even if interrupted before the caller receives the result.
   The orchestration cost summary sets `cost_is_lower_bound` and counts
   `incomplete_proxy_settlements` by status, even for a zero initial charge.
   A forcibly killed worker cannot perform settlement. Its VM is still stopped

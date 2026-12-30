@@ -1231,6 +1231,7 @@ class _TokenRecord:
     reserved_usd: float = 0.0              # in-flight request reservations
     model_allowlist: frozenset | None = None   # normalized ids; None = any
     unpriced_requests: int = 0             # usage seen but model unpriced
+    unscanned_requests: int = 0            # usage extraction failed
     last_model: str | None = None
     requests_in_flight: int = 0            # admitted, including zero-reserve calls
 
@@ -1948,6 +1949,7 @@ class LLMDispatcher:
                 "requests_made": rec.requests_made,
                 "requests_in_flight": rec.requests_in_flight,
                 "unpriced_requests": rec.unpriced_requests,
+                "unscanned_requests": rec.unscanned_requests,
                 "last_model": rec.last_model,
                 "expires_at": rec.expires_at,
             }
@@ -2164,6 +2166,8 @@ class LLMDispatcher:
                 rec.spent_usd += cost
             if saw_usage and not priced:
                 rec.unpriced_requests += 1
+            if unscanned or scan_failed:
+                rec.unscanned_requests += 1
             if usage.get("model"):
                 rec.last_model = usage["model"]
         if saw_usage and not priced:

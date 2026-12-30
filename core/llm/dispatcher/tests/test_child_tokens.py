@@ -395,6 +395,27 @@ class TestMintAndDispatch:
             spend = d.child_spend(info["token_id"])
             assert spend["spent_usd"] == 0.0
             assert spend["unpriced_requests"] == 1
+            assert spend["unscanned_requests"] == 0
+
+    @pytest.mark.parametrize("failed", [True, False])
+    def test_failed_or_truncated_usage_scan_keeps_spend_incomplete(self, fake_creds, tmp_path, failed):
+        from types import SimpleNamespace
+
+        with ExitStack() as cleanup:
+            upstream = _Upstream("json")
+            cleanup.callback(upstream.shutdown)
+            dispatcher = _make_dispatcher(fake_creds, tmp_path, upstream)
+            cleanup.callback(dispatcher.shutdown)
+            token, info = dispatcher.allocate_child("test", budget_usd=1.0, ttl_s=600)
+            scanner = SimpleNamespace(truncated=not failed, extract=lambda: {
+                "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
+                "cache_creation_tokens": 0, "scan_failed": failed, "model": _PRICED_MODEL,
+            })
+            dispatcher._book_child_usage(dispatcher._tokens[token], scanner, aborted=False)
+            spend = dispatcher.child_spend(info["token_id"])
+            assert spend["spent_usd"] == 0
+            assert spend["unpriced_requests"] == 0
+            assert spend["unscanned_requests"] == 1
 
 
 # ---------------------------------------------------------------------------

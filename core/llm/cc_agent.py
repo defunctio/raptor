@@ -152,14 +152,23 @@ def _settle_cc_proxy_credentials(
     except (RuntimeError, OSError):
         logger.warning("%s could not read child-token spend", log_label)
     pending = spend.get("requests_in_flight")
-    if not revoked or spend.get("status") != "revoked" or type(pending) is not int:
+    unpriced = spend.get("unpriced_requests")
+    unscanned = spend.get("unscanned_requests", 0)
+    raw = spend.get("spent_usd")
+    booked = sanitize_cost(raw)
+    # A drained request can still lack a price or a usable usage record.
+    # Never mistake a missing or malformed ledger for a completed zero.
+    if (not revoked or spend.get("status") != "revoked"
+            or any(type(n) is not int or n < 0 for n in (pending, unpriced, unscanned))
+            or type(raw) not in (float, int) or raw != booked or unscanned):
         settlement = "unavailable"
+    elif pending:
+        settlement = "pending"
     else:
-        settlement = "pending" if pending else "settled"
+        settlement = "unpriced" if unpriced else "settled"
     if settlement != "settled":
         logger.warning("%s child-token settlement %s, recorded cost is a lower bound",
                        log_label, settlement)
-    booked = sanitize_cost(spend.get("spent_usd"))
     logger.info(
         "%s: credential-proxy spend $%.4f of $%.2f budget "
         "(%s requests, token %s)",
@@ -177,7 +186,9 @@ def _settle_cc_proxy_credentials(
                 # separately and never share a per-run spend file.
                 "reconciled_usd": booked,
                 "requests_made": spend.get("requests_made", 0),
-                "unpriced_requests": spend.get("unpriced_requests", 0),
+                "unpriced_requests": unpriced,
+                "unscanned_requests": unscanned,
+                "cost_is_lower_bound": settlement != "settled",
                 "last_model": spend.get("last_model"),
                 "status": spend.get("status"),
                 "requests_in_flight": pending,

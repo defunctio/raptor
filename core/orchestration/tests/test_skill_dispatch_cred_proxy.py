@@ -190,6 +190,35 @@ class TestSettlement:
             token="tok", token_id="tid", child_socket=Path("/unused"), budget_usd=5.0,
         )
 
+    def test_observed_unpriced_usage_marks_even_a_partially_priced_skill(self, monkeypatch, tmp_path):
+        import core.llm.dispatcher.client as client_mod
+
+        monkeypatch.setattr(client_mod, "revoke_child_token", lambda _: {"revoked": True})
+        monkeypatch.setattr(client_mod, "child_token_spend", lambda *args, **kwargs: {
+            "status": "revoked", "spent_usd": 0.75, "requests_in_flight": 0,
+            "requests_made": 2, "unpriced_requests": 1,
+        })
+        ledger = agent._settle_cc_proxy_credentials(self._creds(), tmp_path, "test")
+        artifact = json.loads((tmp_path / "cc-proxy-spend.json").read_text())
+        assert ledger.settlement == artifact["settlement"] == "unpriced"
+        assert artifact["cost_is_lower_bound"] is True
+        assert artifact["unpriced_requests"] == 1 and artifact["reconciled_usd"] == 0.75
+
+    @pytest.mark.parametrize("change", [
+        {"unscanned_requests": 1}, {"unpriced_requests": -1}, {"requests_in_flight": False},
+        {"spent_usd": None}, {"spent_usd": "missing"},
+    ])
+    def test_incomplete_or_invalid_snapshot_never_certifies_spend(self, monkeypatch, change):
+        import core.llm.dispatcher.client as client_mod
+
+        monkeypatch.setattr(client_mod, "revoke_child_token", lambda _: {"revoked": True})
+        monkeypatch.setattr(client_mod, "child_token_spend", lambda *args, **kwargs: {
+            "status": "revoked", "spent_usd": 0, "requests_in_flight": 0,
+            "unpriced_requests": 0, **change,
+        })
+        ledger = agent._settle_cc_proxy_credentials(self._creds(), None, "test")
+        assert ledger.settlement == "unavailable"
+
     def test_settle_reconciles_revokes_and_writes_artifact(
         self, monkeypatch, tmp_path,
     ):
