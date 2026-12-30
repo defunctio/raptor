@@ -10,8 +10,10 @@ import shutil
 import stat
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from core.config import agent_vm_trust
 
 
 def _check_parents(path: Path, *, hypervisor: bool = False) -> None:
@@ -45,6 +47,11 @@ class AgentVM:
     initrd: Path
     machine: str
     accelerator: str
+    seal: agent_vm_trust.ImageSeal | None = field(default=None, repr=False)
+
+    def check_seal(self) -> None:
+        if self.seal is not None:
+            self.seal.check()
 
     @staticmethod
     def host_platform() -> tuple[str, str, str]:
@@ -158,4 +165,5 @@ class AgentVM:
         qemu, machine, accelerator = cls.host_hypervisor()
         kernel, initrd = cls.image_files()
         cls.image_protocol(kernel.parent, machine)
-        return cls(qemu, kernel, initrd, machine, accelerator)
+        seal = agent_vm_trust.verify(kernel.parent, machine)
+        return cls(qemu, kernel, initrd, machine, accelerator, seal)

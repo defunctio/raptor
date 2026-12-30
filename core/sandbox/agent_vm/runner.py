@@ -39,7 +39,7 @@ def _runtime() -> AgentVM:
 
 
 def check_agent_vm_available() -> bool:
-    """Cheap admission check. The launch handshake is mandatory even on success."""
+    """Check admission, including any required signatures. Always handshake at launch."""
     try:
         _runtime()
     except SandboxSetupError:
@@ -48,6 +48,7 @@ def check_agent_vm_available() -> bool:
 
 
 def _command(vm: AgentVM) -> list[str]:
+    vm.check_seal()
     # No default devices, disks, virtfs, NIC, QMP, interactive monitor or
     # inherited user configuration. No guest-controlled value goes on argv.
     return [
@@ -152,6 +153,7 @@ def check_guest_boot() -> None:
     vm = _runtime()
     with _boot(vm) as sock:
         _expect(sock, time.monotonic() + _BOOT_TIMEOUT_S, wire.frame(b"V", wire.VERSION))
+        vm.check_seal()
 
 
 def run_agent_vm(
@@ -258,6 +260,9 @@ def run_agent_vm(
                         if deadline <= boot_deadline:
                             raise  # The overall job deadline was the limiting one.
                         raise wire.ProtocolError("agent VM boot timed out before the handshake") from exc
+                    # The supervisor opens QEMU's paths after admission. Refuse
+                    # concurrent replacement or key rotation before any job bytes.
+                    vm.check_seal()
                     send(b"J", job)
                     snapshot(roots, send, exclude=excluded,
                              deadline=deadline, denied=blocked, projects=projects)

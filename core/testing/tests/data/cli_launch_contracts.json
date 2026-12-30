@@ -527,6 +527,7 @@
     "core/sandbox/tests/socket_server.py": "ea1f08384fd16cb00f2a05002b4e5a0899ed867359cf10470ee7df20875130d6",
     "core/sandbox/tests/test_agent_vm.py": "d1f0cbd99f46c0447b2b456c5fe44cc39a685960cd845475406b7a614c4faa55",
     "core/sandbox/tests/test_agent_vm_native.py": "30c638d6fe97582ece6725c69d1384241b56661613b35692a36b8e9fb45c72e7",
+    "core/sandbox/tests/test_agent_vm_trust.py": "f58a95a86bf52b55f4ffc8aa2ed65b5131924304933614ecbd5b9e1e324b2546",
     "core/sandbox/tests/test_audit_failclosed.py": "da7607dc982a91af3e5d886e116f2bb9383d88342a3d6c2c653e13856f73218e",
     "core/sandbox/tests/test_audit_propagation.py": "15d5f153af9977947299b2dc82d1c28b3e9cba94fe3750be687aa9c37f35eeb8",
     "core/sandbox/tests/test_bare_run_attribution.py": "08692ac249c3e3e459093f4cf77251fabb10b4256b002c9562c809583b7d1b2e",
@@ -24088,6 +24089,54 @@
       "count": 1,
       "contract": "non-cli-probe",
       "purpose": "Observe the isolated supervisor launch, verify the sole accelerator and check that each offline probe process group exits."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_trust.py",
+      "scope": "_release",
+      "signature": "71babee1bc7237b36d16277ebef716794c98c06a6c938d4dcd8ac4ed27302b89",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Sign a local synthetic VM statement for the selected fixture architecture and namespace."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_trust.py",
+      "scope": "_ssh",
+      "signature": "4913d62d9f0a47bafb75c04106318167f0d5994bed11e5552ece29eb4da98390",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Run the system OpenSSH tool with an isolated environment and no credentials or SSH agent."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_trust.py",
+      "scope": "keys",
+      "signature": "174e7f90501af71189c41e0778feae5b0216dcb4f763220b908b094d08ced650",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Generate disposable signing keys in a private temporary directory and remove them at fixture teardown."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_trust.py",
+      "scope": "release",
+      "signature": "aac54c7d2ee2268a71e36ffeddc71c0125564dadb4eed1075f30dcc9b9f1ed9b",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Prepare a signed offline fixture with a separate trusted public key list."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_trust.py",
+      "scope": "test_refuse_unsafe_or_incompatible_configuration",
+      "signature": "cf382f9c307794e09397c23e8c6f3395e58869d0a069537c59910aee3815504e",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Create a local fixture with an incompatible architecture or signature namespace."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_trust.py",
+      "scope": "test_upgrade_rotation_revocation_and_explicit_rollback",
+      "signature": "713ce0561c969dbe2827d551f7d5363b53ed77135d5c49aa62e3a51eb6041e2f",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Create a second signed fixture for key rotation, rollback and revocation checks."
     },
     {
       "path": "core/sandbox/tests/test_audit_failclosed.py",
