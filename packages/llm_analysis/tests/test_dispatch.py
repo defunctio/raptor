@@ -442,11 +442,11 @@ class TestGroupAnalysisTask:
 
 
 class TestDispatchTaskIntegration:
-    @pytest.mark.parametrize("settlement", ["pending", "unavailable", "settled", None])
+    @pytest.mark.parametrize("settlement", ["pending", "unavailable", "unpriced", "settled", None])
     @pytest.mark.parametrize("failed", [False, True])
     def test_proxy_settlement_comes_only_from_host(self, settlement, failed):
         tracker = CostTracker()
-        incomplete = settlement in ("pending", "unavailable")
+        incomplete = settlement in ("pending", "unavailable", "unpriced")
 
         def review(*args):
             payload = {"error": "timeout"} if failed else {"content": "review"}
@@ -543,6 +543,53 @@ class TestDispatchTaskIntegration:
         else:
             assert sum("error" in row for row in dispatch()) == 1
             assert len(calls) == 2
+
+    @pytest.mark.parametrize("where", ["submit", "collect"])
+    @pytest.mark.parametrize("failed", [False, True])
+    def test_interrupt_during_registration_or_booking_preserves_one_charge(self, monkeypatch, where, failed):
+        from concurrent.futures import ThreadPoolExecutor
+
+        collector = threading.current_thread()
+        stop = KeyboardInterrupt()
+
+        class Pool(ThreadPoolExecutor):
+            def submit(self, *args, **kwargs):
+                future = super().submit(*args, **kwargs)
+                if where == "submit":
+                    # The worker has finished but its Future has not yet
+                    # reached the caller's map.
+                    future.result(timeout=5)
+                    raise stop
+                return future
+
+        class Tracker(CostTracker):
+            def add_cost(self, *args, **kwargs):
+                super().add_cost(*args, **kwargs)
+                # Simulate a signal immediately after collector-side booking.
+                if where == "collect" and threading.current_thread() is collector and self.total_cost == 0.25:
+                    raise stop
+
+        def collect(futures):
+            yield next(iter(futures))
+            # When workers own booking the interrupt arrives here instead.
+            raise stop
+
+        def review(*args):
+            payload = {"error": "timeout"} if failed else {"content": "done"}
+            return DispatchResult(payload, cost=0.25, tokens=11, thinking_tokens=4,
+                                  model="fixture", proxy_settlement="pending")
+
+        monkeypatch.setattr("packages.llm_analysis.dispatch.ThreadPoolExecutor", Pool)
+        monkeypatch.setattr("packages.llm_analysis.dispatch.as_completed", collect)
+        tracker = Tracker()
+        with pytest.raises(KeyboardInterrupt) as caught:
+            dispatch_task(AnalysisTask(), [_make_finding("a")], review, {}, {}, tracker)
+        assert caught.value is stop
+        assert tracker.total_cost == 0.25
+        summary = tracker.get_summary()
+        assert summary["total_tokens"] == 11
+        assert summary["thinking_tokens"] == 4
+        assert summary["incomplete_proxy_settlements"] == {"pending": 1}
 
     def test_collector_interruption_never_double_books_consumed_results(self, monkeypatch):
         tracker = CostTracker(0)

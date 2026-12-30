@@ -14,16 +14,18 @@ def test_direct_validation_dispatch_counts_unsettled_calls_even_without_a_charge
     responses = iter((
         DispatchResult({"error": "timeout"}, cost=0.4, proxy_settlement="pending"),
         DispatchResult({"ok": True}, proxy_settlement="unavailable"),
+        DispatchResult({"ok": True}, proxy_settlement="unpriced"),
         DispatchResult({"ok": True}, cost=0.1, proxy_settlement="settled"),
     ))
     client = DispatchClient(lambda *args: next(responses), None, cost_tracker=tracker)
     assert client.generate_structured("first", {}) is None
     assert client.generate_structured("second", {}) == {"ok": True}
     assert client.generate_structured("third", {}) == {"ok": True}
+    assert client.generate_structured("fourth", {}) == {"ok": True}
     summary = tracker.get_summary()
     assert summary["total_cost"] == 0.5
     assert summary["cost_is_lower_bound"] is True
-    assert summary["incomplete_proxy_settlements"] == {"pending": 1, "unavailable": 1}
+    assert summary["incomplete_proxy_settlements"] == {"pending": 1, "unavailable": 1, "unpriced": 1}
 
 
 def test_direct_validation_dispatch_propagates_run_budget_stop():

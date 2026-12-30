@@ -18,7 +18,7 @@ from typing import Any
 
 from core.llm.budget_errors import is_budget_exceeded_error
 from core.llm.coerce import structured_result
-from core.llm.cost import sanitize_iterations
+from core.llm.cost import INCOMPLETE_SETTLEMENTS, sanitize_iterations
 
 logger = logging.getLogger(__name__)
 
@@ -109,7 +109,7 @@ class DispatchClient:
         # This adapter calls the dispatcher directly, outside the batch
         # collector. An incomplete ledger matters even at zero known cost.
         status = getattr(response, "proxy_settlement", None)
-        if status in ("pending", "unavailable"):
+        if status in INCOMPLETE_SETTLEMENTS:
             record = getattr(self._cost_tracker, "record_incomplete_settlement", None)
             if callable(record):
                 record(status)
