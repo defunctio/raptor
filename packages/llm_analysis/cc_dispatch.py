@@ -23,6 +23,7 @@ from core.llm.cc_adapter import (
 )
 from core.llm.cc_agent import GUEST_AGENT, AgentSpend, run_cc_agent
 from core.llm.cost import sanitize_iterations
+from core.sandbox.errors import AgentVMExecutionError
 from core.security.log_sanitisation import (
     escape_nonprintable,
     sanitise_for_terminal,
@@ -131,6 +132,15 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
     def outcome(**kwargs) -> DispatchResult:
         return DispatchResult(proxy_settlement=ledger.settlement, **kwargs)
 
+    def interrupted(message: str, stdout: bytes | None) -> DispatchResult:
+        # A complete envelope may have arrived before the terminal frame
+        # was lost. Preserve its usage without treating the job as successful.
+        metadata, cost = _envelope_usage(stdout, "", ledger)
+        model = metadata.get("analysed_by")
+        return outcome(result={"error": message}, cost=cost,
+                       tokens=sanitize_iterations(metadata.get("_tokens", 0)),
+                       model=model if isinstance(model, str) else "")
+
     try:
         from core.security.cc_trust import open_cc_trust_check
         with open_cc_trust_check(str(target)) as held:
@@ -141,8 +151,9 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
                 events_output=Path(out_dir).resolve(), recheck=held.recheck, ledger=ledger,
             )
     except subprocess.TimeoutExpired as e:
-        _, cost = _envelope_usage(e.stdout, "", ledger)
-        return outcome(result={"error": f"timeout after {timeout}s"}, cost=cost)
+        return interrupted(f"timeout after {timeout}s", e.stdout)
+    except AgentVMExecutionError as e:
+        return interrupted(f"OS error invoking sandbox: {e}", e.stdout)
     except (FileNotFoundError, PermissionError) as e:
         return outcome(result={"error": f"sandbox-launch failure: {e!r}"},
                        cost=ledger.reconcile())

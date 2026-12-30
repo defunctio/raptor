@@ -143,6 +143,73 @@ def test_reviewer_reconciles_metered_cost_on_all_exits(
     assert not (tmp_path / "cc-proxy-spend.json").exists()
 
 
+@pytest.mark.fresh_process
+@pytest.mark.parametrize("mode", ["env", "proxy"])
+@pytest.mark.parametrize("end", ["eof", "guest-error", "cancel"])
+def test_review_keeps_usage_but_rejects_result_after_channel_loss(tmp_path, monkeypatch, mode, end):
+    import socket
+    from contextlib import contextmanager, nullcontext
+
+    from core.config.agent_vm import AgentVM
+    from core.llm import cc_agent
+    from core.llm.dispatcher import client
+    from core.sandbox.agent_vm import runner
+    from core.sandbox.agent_vm.cancellation import ReviewBatch
+
+    repo = tmp_path / "source"
+    repo.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    monkeypatch.setenv("RAPTOR_CC_CREDENTIAL_MODE", mode)
+    vm = AgentVM(tmp_path / "qemu", tmp_path / "kernel", tmp_path / "initrd", "q35", "tcg")
+    monkeypatch.setattr(runner, "_runtime", lambda: vm)
+    monkeypatch.setattr(runner, "_route", lambda *args: nullcontext("unused"))
+    creds = cc_agent._CCProxyCredentials("synthetic", "fixture", tmp_path / "unused", 1.0)
+    monkeypatch.setattr(cc_agent, "_setup_cc_proxy_credentials", lambda *args, **kw: creds)
+    monkeypatch.setattr(client, "revoke_child_token", lambda _: {"revoked": True})
+    monkeypatch.setattr(client, "child_token_spend", lambda *args, **kw: {
+        "spent_usd": 0.25, "status": "revoked", "requests_in_flight": 0,
+    })
+    launched = []
+    batch = ReviewBatch()
+    if end == "cancel":
+        receive = runner.Result.receive
+
+        def interrupt(result, tag, data):
+            done = receive(result, tag, data)
+            if tag == b"1":
+                batch.cancel(KeyboardInterrupt())
+            return done
+
+        monkeypatch.setattr(runner.Result, "receive", interrupt)
+
+    @contextmanager
+    def boot(machine):
+        launched.append(machine)
+        envelope = json.dumps({
+            "result": "must-not-be-used", "total_cost_usd": 0.4,
+            "usage": {"input_tokens": 10, "output_tokens": 3}, "modelUsage": {"test-model": {}},
+        }).encode()
+        host, peer = socket.socketpair()
+        with host, peer:
+            peer.sendall(wire.frame(b"V", wire.VERSION) + wire.frame(b"A") + wire.frame(b"1", envelope))
+            if end == "guest-error":
+                peer.sendall(wire.frame(b"X"))
+            if end != "cancel":
+                peer.shutdown(socket.SHUT_WR)
+            yield host
+
+    monkeypatch.setattr(runner, "_boot", boot)
+    result = batch.run(lambda: invoke_cc_simple("review", None, repo, "ignored", out, timeout=5))
+    assert launched == [vm]
+    assert set(result.result) == {"error"}
+    assert "must-not-be-used" not in result.result["error"]
+    assert result.cost == 0.4
+    assert result.tokens == 13 and result.model == "test-model"
+    assert result.proxy_settlement == ("settled" if mode == "proxy" else None)
+    assert not list(out.iterdir())
+
+
 def test_untrusted_repo_cannot_reach_vm(captured_helper_kwargs, tmp_path, monkeypatch):
     monkeypatch.setattr("core.security.cc_trust._trust_override_set", False)
     (tmp_path / ".mcp.json").write_text('{"mcpServers":{"example":{"command":"unused"}}}')

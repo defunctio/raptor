@@ -278,30 +278,35 @@ def _review_pool(
     workers: int, batch: ReviewBatch, futures: dict, accounted: set, cost_tracker: Any,
 ):
     """Stop the queue before executor exit can start further billable jobs."""
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        try:
-            yield executor
-            if batch.failure is not None:
-                raise batch.failure
-        except BaseException as exc:
-            batch.cancel(exc)
-            executor.shutdown(wait=True, cancel_futures=True)
-            # A terminal exception skips normal processing and the nonfatal
-            # circuit-breaker sweep. Preserve usage that reached us while
-            # exiting, including error envelopes and interrupted processing.
-            for future in futures:
-                if future in accounted or future.cancelled() or future.exception() is not None:
-                    continue
-                result = future.result()
-                cost = getattr(result, "cost", 0) or 0
-                tokens = getattr(result, "tokens", 0) or 0
-                thinking = getattr(result, "thinking_tokens", 0) or 0
-                if cost or tokens or thinking:
-                    cost_tracker.add_cost(
-                        getattr(result, "model", "") or "unknown", cost,
-                        tokens=tokens, thinking_tokens=thinking,
-                    )
-            raise
+    executor = ThreadPoolExecutor(max_workers=workers)
+    try:
+        yield executor
+        # After a breaker or auth abort, a running call can still raise a
+        # terminal error. Join inside the interrupt handler and check the
+        # batch before the ordinary straggler sweep can turn it into a row.
+        if batch.failure is None:
+            executor.shutdown(wait=True)
+        if batch.failure is not None:
+            raise batch.failure
+    except BaseException as exc:
+        batch.cancel(exc)
+        executor.shutdown(wait=True, cancel_futures=True)
+        # A terminal exception skips normal processing and the nonfatal
+        # circuit-breaker sweep. Preserve usage that reached us while
+        # exiting, including error envelopes and interrupted processing.
+        for future in futures:
+            if future in accounted or future.cancelled() or future.exception() is not None:
+                continue
+            result = future.result()
+            cost = getattr(result, "cost", 0) or 0
+            tokens = getattr(result, "tokens", 0) or 0
+            thinking = getattr(result, "thinking_tokens", 0) or 0
+            if cost or tokens or thinking:
+                cost_tracker.add_cost(
+                    getattr(result, "model", "") or "unknown", cost,
+                    tokens=tokens, thinking_tokens=thinking,
+                )
+        raise
 
 
 def dispatch_task(
