@@ -196,7 +196,7 @@ class TestSettlement:
         monkeypatch.setattr(client_mod, "revoke_child_token", lambda _: {"revoked": True})
         monkeypatch.setattr(client_mod, "child_token_spend", lambda *args, **kwargs: {
             "status": "revoked", "spent_usd": 0.75, "requests_in_flight": 0,
-            "requests_made": 2, "unpriced_requests": 1,
+            "requests_made": 2, "unpriced_requests": 1, "unscanned_requests": 0,
         })
         ledger = agent._settle_cc_proxy_credentials(self._creds(), tmp_path, "test")
         artifact = json.loads((tmp_path / "cc-proxy-spend.json").read_text())
@@ -206,7 +206,8 @@ class TestSettlement:
 
     @pytest.mark.parametrize("change", [
         {"unscanned_requests": 1}, {"unpriced_requests": -1}, {"requests_in_flight": False},
-        {"spent_usd": None}, {"spent_usd": "missing"},
+        {"spent_usd": None}, {"spent_usd": "missing"}, {"spent_usd": 10**400},
+        {"unscanned_requests": None},
     ])
     def test_incomplete_or_invalid_snapshot_never_certifies_spend(self, monkeypatch, change):
         import core.llm.dispatcher.client as client_mod
@@ -214,7 +215,7 @@ class TestSettlement:
         monkeypatch.setattr(client_mod, "revoke_child_token", lambda _: {"revoked": True})
         monkeypatch.setattr(client_mod, "child_token_spend", lambda *args, **kwargs: {
             "status": "revoked", "spent_usd": 0, "requests_in_flight": 0,
-            "unpriced_requests": 0, **change,
+            "unpriced_requests": 0, "unscanned_requests": 0, **change,
         })
         ledger = agent._settle_cc_proxy_credentials(self._creds(), None, "test")
         assert ledger.settlement == "unavailable"
@@ -228,7 +229,7 @@ class TestSettlement:
             client_mod, "child_token_spend",
             lambda tid, **kw: {
                 "token_id": tid, "spent_usd": 0.75, "budget_usd": 5.0,
-                "requests_made": 3, "unpriced_requests": 0,
+                "requests_made": 3, "unpriced_requests": 0, "unscanned_requests": 0,
                 "last_model": "claude-opus-4-8", "status": "revoked",
                 "requests_in_flight": 0,
             },

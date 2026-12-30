@@ -79,6 +79,14 @@ class _Upstream:
                     "headers": dict(self.headers.items()),
                     "body": body,
                 })
+                if outer.mode in ("missing", "free", "rejected"):
+                    payload = b'{"input_tokens":10}'
+                    self.send_response(429 if outer.mode == "rejected" else 200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
                 if outer.mode == "json":
                     resp = json.dumps({
                         "id": "msg_test",
@@ -113,8 +121,8 @@ class _Upstream:
                     b'event: message_stop\n'
                     b'data: {"type":"message_stop"}\n\n'
                 )
-                if outer.mode == "sse":
-                    payload = start + delta + final
+                if outer.mode in ("sse", "partial"):
+                    payload = start + delta + (final if outer.mode == "sse" else b"")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Content-Length", str(len(payload)))
@@ -343,13 +351,18 @@ class TestMintAndDispatch:
             # output_tokens from the FINAL message_delta frame (500),
             # not the message_start placeholder (1).
             assert spend["spent_usd"] == pytest.approx(_expected_cost())
+            assert spend["unscanned_requests"] == 0
 
     @pytest.mark.upstream_forward
+    @pytest.mark.parametrize("mode", ["abort", "partial"])
     def test_streamed_abort_books_what_upstream_reported(
-        self, fake_creds, tmp_path,
+        self, fake_creds, tmp_path, mode, monkeypatch,
     ):
+        from core.llm import cc_agent
+        from core.llm.dispatcher import client as admin
+
         with ExitStack() as cleanup:
-            upstream = _Upstream("abort")
+            upstream = _Upstream(mode)
             cleanup.callback(upstream.shutdown)
             d = _make_dispatcher(fake_creds, tmp_path, upstream)
             cleanup.callback(d.shutdown)
@@ -368,6 +381,38 @@ class TestMintAndDispatch:
             assert spend["spent_usd"] == pytest.approx(
                 _expected_cost(in_tokens=1000, out_tokens=1),
             )
+            # An initial message_start is only a floor. This is also true
+            # if the stream ended cleanly at the HTTP layer.
+            assert spend["unscanned_requests"] == 1
+            monkeypatch.setenv("RAPTOR_LLM_SOCKET", str(d.socket_path))
+            worker = _worker_token(d)
+            monkeypatch.setattr(admin, "_get_or_read_token", lambda: worker)
+            creds = cc_agent._CCProxyCredentials(token, info["token_id"], tmp_path / "unused", 1.0)
+            ledger = cc_agent._settle_cc_proxy_credentials(creds, tmp_path, "test")
+            assert ledger.dispatcher_usd == pytest.approx(spend["spent_usd"])
+            assert ledger.settlement == "unavailable"
+            record = json.loads((tmp_path / "cc-proxy-spend.json").read_text())
+            assert record["cost_is_lower_bound"] and record["unscanned_requests"] == 1
+            assert record["status"] == "revoked" and record["requests_in_flight"] == 0
+
+    @pytest.mark.upstream_forward
+    @pytest.mark.parametrize("mode", ["missing", "free", "rejected"])
+    def test_missing_usage_is_incomplete_only_when_a_charge_is_possible(
+        self, fake_creds, tmp_path, mode,
+    ):
+        with ExitStack() as cleanup:
+            upstream = _Upstream(mode)
+            cleanup.callback(upstream.shutdown)
+            d = _make_dispatcher(fake_creds, tmp_path, upstream)
+            cleanup.callback(d.shutdown)
+            token, info = d.allocate_child("test", budget_usd=1.0, ttl_s=600)
+            with _uds_client(d) as client:
+                url = "http://_/anthropic/v1/messages/count_tokens" if mode == "free" else None
+                response = _messages_post(client, token, url=url)
+            assert response.status_code == (429 if mode == "rejected" else 200)
+            record = d.child_spend(info["token_id"])
+            assert record["unscanned_requests"] == int(mode == "missing")
+            assert record["spent_usd"] == 0
 
     def test_unpriced_model_books_zero_and_flags(self, fake_creds, tmp_path):
         with ExitStack() as cleanup:
@@ -407,7 +452,7 @@ class TestMintAndDispatch:
             dispatcher = _make_dispatcher(fake_creds, tmp_path, upstream)
             cleanup.callback(dispatcher.shutdown)
             token, info = dispatcher.allocate_child("test", budget_usd=1.0, ttl_s=600)
-            scanner = SimpleNamespace(truncated=not failed, extract=lambda: {
+            scanner = SimpleNamespace(truncated=not failed, expects_usage=True, extract=lambda: {
                 "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
                 "cache_creation_tokens": 0, "scan_failed": failed, "model": _PRICED_MODEL,
             })

@@ -149,7 +149,8 @@ def test_zero_envelope_timeout_reports_unpriced_proxy_requests(tmp_path, monkeyp
 
     monkeypatch.setenv("RAPTOR_CC_CREDENTIAL_MODE", "proxy")
     creds = cc_agent._CCProxyCredentials("synthetic", "local-id", tmp_path / "unused", 1.0)
-    spend = {"status": "revoked", "spent_usd": 0, "requests_in_flight": 0, "unpriced_requests": 1}
+    spend = {"status": "revoked", "spent_usd": 0, "requests_in_flight": 0,
+             "unpriced_requests": 1, "unscanned_requests": 0}
     with (patch.object(cc_agent, "_setup_cc_proxy_credentials", return_value=creds),
           patch.object(client, "child_token_spend", return_value=spend),
           patch.object(client, "revoke_child_token", return_value={"revoked": True}),
@@ -184,7 +185,8 @@ def test_review_keeps_usage_but_rejects_result_after_channel_loss(tmp_path, monk
     monkeypatch.setattr(cc_agent, "_setup_cc_proxy_credentials", lambda *args, **kw: creds)
     monkeypatch.setattr(client, "revoke_child_token", lambda _: {"revoked": True})
     monkeypatch.setattr(client, "child_token_spend", lambda *args, **kw: {
-        "spent_usd": 0.25, "status": "revoked", "requests_in_flight": 0, "unpriced_requests": 0,
+        "spent_usd": 0.25, "status": "revoked", "requests_in_flight": 0,
+        "unpriced_requests": 0, "unscanned_requests": 0,
     })
     launched = []
     batch = ReviewBatch()

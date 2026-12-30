@@ -385,7 +385,7 @@
     "core/llm/dispatcher/tests/test_inproc_scratch_cleanup.py": "6838c8b8a7f3e1691847e5242a551e8e0c56ae989fd5c556132d94c2e32ef5bb",
     "core/llm/dispatcher/tests/test_orphan_cancel.py": "1381aaab3195e48e93680ce159dccdc603ae769b6adf7fe1f483b223c68109de",
     "core/llm/dispatcher/tests/test_socket_scope_unwind.py": "f1986b969ce2e6e850e6c3141cbe2a8c25b9a1d844a39a74dad0030d0c68e2fd",
-    "core/llm/dispatcher/tests/test_usage_scan_jail.py": "26db8592c57e9d80cd72fe1f9f0e290740e13a1992b7f717bfa36e62d8274164",
+    "core/llm/dispatcher/tests/test_usage_scan_jail.py": "9f4f9e6baf1de8d97f22e257ca09f8c47c684adcb861a259256082d7301b402d",
     "core/llm/model_brokers/tests/broker_fixtures.py": "a8526d67f5586faea2146c1290ed05a0b5344603338b1cec324f93b286352f05",
     "core/llm/model_brokers/tests/test_registry.py": "184477a29559f0faf425cf4ee11aedd28dd505ad61f4b6554a291ef684f8526a",
     "core/llm/scorecard/tests/conftest.py": "789804d5eebd6d99e98264f9c7867b6d4deb05a3f703ff5c6a8c55733b79d482",

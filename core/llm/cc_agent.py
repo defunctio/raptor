@@ -153,7 +153,7 @@ def _settle_cc_proxy_credentials(
         logger.warning("%s could not read child-token spend", log_label)
     pending = spend.get("requests_in_flight")
     unpriced = spend.get("unpriced_requests")
-    unscanned = spend.get("unscanned_requests", 0)
+    unscanned = spend.get("unscanned_requests")
     raw = spend.get("spent_usd")
     booked = sanitize_cost(raw)
     # A drained request can still lack a price or a usable usage record.

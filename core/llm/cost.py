@@ -49,7 +49,7 @@ def sanitize_cost(raw: Any) -> float:
         return 0.0
     try:
         as_float = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     if not math.isfinite(as_float) or as_float < 0:
         return 0.0

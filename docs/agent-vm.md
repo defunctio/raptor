@@ -78,8 +78,11 @@ host-selected Unix socket. The VM's loopback listener is private to that job.
   including on failures and timeouts. A `pending`, `unpriced` or `unavailable`
   settlement in the skill ledger or reviewer result means the total is a
   lower bound. An unpriced request has known usage but lacks a model price.
-  A failed usage scan makes the final amount unavailable. Workers record
-  each charge once, even if interrupted before the caller receives the result.
+  Failed scans, interrupted streams and missing final usage leave the
+  recorded amount as a lower bound even after all requests have drained.
+  Restart an older dispatcher after upgrading so it can report incomplete
+  usage. Workers record each charge once, even if interrupted before the
+  caller receives the result.
   The orchestration cost summary sets `cost_is_lower_bound` and counts
   `incomplete_proxy_settlements` by status, even for a zero initial charge.
   A forcibly killed worker cannot perform settlement. Its VM is still stopped
