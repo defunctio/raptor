@@ -16,6 +16,7 @@ If external LLM fails entirely, falls back to CC dispatch automatically.
 import contextlib
 import copy
 import logging
+import math
 import os
 import sys
 import threading
@@ -206,13 +207,17 @@ class CostTracker:
 
     def get_summary(self) -> dict[str, Any]:
         with self._lock:
+            # A tiny positive ceiling can overflow even for a real charge.
+            # Omit the derived percentage when JSON cannot represent it.
+            # Budget enforcement still uses the full ratio.
+            percent = self._budget_ratio() * 100
             summary = {
                 "total_cost": round(self._total_cost, 4),
                 "total_tokens": self._total_tokens,
                 # An uncapped run uses +inf internally; JSON represents
                 # its absent ceiling as null while enforcement stays unchanged.
-                "max_cost": None if self._max_cost == float("inf") else self._max_cost,
-                "budget_used_percent": round(self._budget_ratio() * 100, 1) if self._max_cost > 0 else 0,
+                "max_cost": self._max_cost if math.isfinite(self._max_cost) else None,
+                "budget_used_percent": round(percent, 1) if math.isfinite(percent) else None,
                 "cost_by_model": {k: round(v, 4) for k, v in self._per_model.items()},
             }
             if self._thinking_tokens > 0:
