@@ -22,12 +22,13 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
 from core.reporting.formatting import format_elapsed as _format_elapsed
 from core.run.finding_status import read_verdict
+from core.sandbox.agent_vm.cancellation import ReviewBatch, current_batch
 from core.security.log_sanitisation import sanitise_for_terminal
 from packages.llm_analysis.cc_dispatch import invoke_cc_simple
 from packages.llm_analysis.finding_adapter import FindingAdapter
@@ -2445,6 +2446,11 @@ def _gate_dispatch_fn(
     """
     def _gated(*args: Any, **kwargs: Any) -> Any:
         with gate:
+            # A sibling may have released the gate because the operator
+            # cancelled the stages while this worker was waiting.
+            batch = current_batch()
+            if batch is not None:
+                batch.check()
             return dispatch_fn(*args, **kwargs)
     return _gated
 
@@ -2478,27 +2484,26 @@ def _run_concurrent_stages(
         stages[0][1]()
         return
 
-    errors: list[BaseException | None] = [None] * len(stages)
-
-    def _runner(idx: int, fn: Callable[[], None]) -> None:
+    # Give each stage its own cancellation scope before starting any
+    # threads. A stage failure belongs to its future. An interruption of
+    # the caller must wake every active VM before waiting for the stage
+    # pools to drain their charges and stop queued reviews.
+    batches = [ReviewBatch() for _ in stages]
+    with ThreadPoolExecutor(max_workers=len(stages), thread_name_prefix="stage") as pool:
         try:
-            fn()
-        except BaseException as exc:  # noqa: BLE001 — re-raised after the join below
-            errors[idx] = exc
-
-    threads = [
-        threading.Thread(
-            target=_runner, args=(i, fn), name=f"stage-{name}", daemon=True,
-        )
-        for i, (name, fn) in enumerate(stages)
-    ]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+            futures = [
+                pool.submit(batch.run, fn)
+                for batch, (_, fn) in zip(batches, stages)
+            ]
+            wait(futures)
+        except BaseException as exc:
+            for batch in batches:
+                batch.cancel(exc)
+            raise
 
     first: BaseException | None = None
-    for (name, _fn), exc in zip(stages, errors):
+    for (name, _fn), future in zip(stages, futures):
+        exc = future.exception()
         if exc is None:
             continue
         if first is None:

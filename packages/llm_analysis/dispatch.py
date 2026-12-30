@@ -27,7 +27,7 @@ from core.llm.structured_call import (
     is_auth_error_text as _is_auth_error,
 )
 from core.run.finding_status import read_verdict
-from core.sandbox.agent_vm.cancellation import ReviewBatch
+from core.sandbox.agent_vm.cancellation import ReviewBatch, current_batch
 from core.security.log_sanitisation import escape_nonprintable
 
 logger = logging.getLogger(__name__)
@@ -461,7 +461,7 @@ def _dispatch_inner(
         lookup matches the recorded response."""
         return getattr(m, "model_name", None) or str(m)
 
-    batch = ReviewBatch()
+    batch = current_batch() or ReviewBatch()
     futures: dict[Future, tuple[Any, Any]] = {}
     accounted: set[Future] = set()
     with _review_pool(max_parallel, batch, futures, accounted, cost_tracker) as executor:
