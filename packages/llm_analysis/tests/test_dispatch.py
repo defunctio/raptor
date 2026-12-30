@@ -442,12 +442,13 @@ class TestGroupAnalysisTask:
 
 
 class TestDispatchTaskIntegration:
-    @pytest.mark.parametrize("terminal", ["interrupt", "setup"])
+    @pytest.mark.parametrize("terminal", ["interrupt", "setup", "budget"])
     def test_terminal_exit_stops_active_channel_cancels_queue_and_keeps_costs(
         self, monkeypatch, terminal,
     ):
         import socket
 
+        from core.llm.budget_errors import LLMBudgetExceededError
         from core.sandbox.agent_vm.cancellation import current_batch
         from core.sandbox.errors import SandboxSetupError
 
@@ -457,6 +458,8 @@ class TestDispatchTaskIntegration:
         calls = []
         tracker = CostTracker(0)
         error = KeyboardInterrupt() if terminal == "interrupt" else SandboxSetupError("VM unavailable")
+        if terminal == "budget":
+            error = LLMBudgetExceededError("run limit")
 
         def review(*args):
             slot = next(slots)
@@ -492,6 +495,32 @@ class TestDispatchTaskIntegration:
         assert tracker.total_cost == 0.25
         assert tracker.get_summary()["total_tokens"] == 11
         assert current_batch() is None
+
+    @pytest.mark.parametrize("terminal", [True, False])
+    def test_wrapped_budget_stop_is_terminal_but_item_refusal_is_local(self, terminal):
+        from core.llm.budget_errors import LLMCallAdmissionRefused, LLMGovernorExceededError
+
+        calls = []
+
+        def review(*args):
+            calls.append(1)
+            if len(calls) == 1:
+                if terminal:
+                    raise RuntimeError("wrapped") from LLMGovernorExceededError("call limit")
+                raise LLMCallAdmissionRefused("budget exceeded")
+            return _make_dispatch_result()
+
+        def dispatch():
+            return dispatch_task(AnalysisTask(), [_make_finding("a"), _make_finding("b")],
+                                 review, {}, {}, CostTracker(), max_parallel=1)
+
+        if terminal:
+            with pytest.raises(RuntimeError, match="wrapped"):
+                dispatch()
+            assert len(calls) == 1
+        else:
+            assert sum("error" in row for row in dispatch()) == 1
+            assert len(calls) == 2
 
     def test_collector_interruption_never_double_books_consumed_results(self, monkeypatch):
         tracker = CostTracker(0)

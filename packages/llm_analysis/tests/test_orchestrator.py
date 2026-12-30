@@ -207,6 +207,38 @@ def _clear_prep_caches():
 class TestOrchestrate:
     """Test the main orchestrate() function routing."""
 
+    @pytest.mark.parametrize("phase", ["probe", "review"])
+    def test_terminal_budget_refusal_never_falls_back_to_vm(self, tmp_path, phase):
+        from core.llm.budget_errors import LLMBudgetExceededError
+        from core.llm.config import LLMConfig, ModelConfig
+        from core.security.envelope_probe import ProbeResult
+
+        config = LLMConfig(primary_model=ModelConfig(provider="anthropic", model_name="test"))
+        probe = ProbeResult(compatible=True, valid_json=True, correct_verdict=True,
+                            nonce_leaked=False, raw_response="{}")
+        report_path = tmp_path / "report.json"
+        report_path.write_text(json.dumps(_make_prep_report()))
+        stop = LLMBudgetExceededError("run limit reached")
+        with (
+            patch("packages.llm_analysis.LLMClient") as client_cls,
+            patch("core.security.envelope_probe.probe_envelope_compatibility",
+                  return_value=probe, side_effect=stop if phase == "probe" else None),
+            patch("packages.llm_analysis.prefilter.make_prefilter_fn", return_value=None),
+            patch("core.sandbox.check_agent_vm_available", return_value=True),
+            patch("packages.llm_analysis.orchestrator.invoke_cc_simple") as fallback,
+        ):
+            client = client_cls.return_value
+            client.config = config
+            client.short_circuits = 0
+            client.scorecard = None
+            client.generate_structured.side_effect = stop
+            with pytest.raises(LLMBudgetExceededError) as caught:
+                orchestrate(prep_report_path=report_path, repo_path=tmp_path,
+                            out_dir=tmp_path / "orch", llm_config=config, max_parallel=1)
+        assert caught.value is stop
+        assert client.generate_structured.call_count == int(phase == "review")
+        fallback.assert_not_called()
+
     @pytest.mark.parametrize("generation_role", ["exploit", "code", "analysis", None])
     def test_generation_model_role_reaches_client(self, tmp_path, generation_role):
         """Real resolution and dispatch route both generators independently of analysis."""

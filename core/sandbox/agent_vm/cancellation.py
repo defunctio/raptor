@@ -9,14 +9,17 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
 from contextvars import ContextVar
 
+from core.llm.budget_errors import is_budget_exceeded_error
+
 _current: ContextVar[ReviewBatch | None] = ContextVar("review_batch", default=None)
 
 
 class ReviewBatch:
     """Bind a batch to its worker threads without changing dispatch callbacks."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, on_budget_stop: Callable[[BaseException], None] | None = None) -> None:
         self._lock = threading.Lock()
+        self._on_budget_stop = on_budget_stop
         self._channels: set[socket.socket] = set()
         self.failure: BaseException | None = None
 
@@ -43,8 +46,12 @@ class ReviewBatch:
         except BaseException as exc:
             # Stop before this pool thread can take another queued review.
             # Ordinary item errors still follow the dispatcher's policy.
-            if not isinstance(exc, Exception) or isinstance(exc, SystemExit):
+            if not isinstance(exc, Exception):
                 self.cancel(exc)
+            elif self.failure is None and is_budget_exceeded_error(exc):
+                self.cancel(exc)
+                if self._on_budget_stop is not None:
+                    self._on_budget_stop(exc)
             raise
         finally:
             _current.reset(token)

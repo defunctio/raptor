@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
+from core.llm.budget_errors import is_budget_exceeded_error
 from core.reporting.formatting import format_elapsed as _format_elapsed
 from core.run.finding_status import read_verdict
 from core.sandbox.agent_vm.cancellation import ReviewBatch, current_batch
@@ -1265,6 +1266,8 @@ def orchestrate(
                     _pm, _pp, dispatch_fn, strict=True,
                 )
             except RuntimeError as _pe:
+                if is_budget_exceeded_error(_pe):
+                    raise
                 return _pn, _pp, None, _pe
             return _pn, _pp, _pr, None
 
@@ -2450,7 +2453,9 @@ def _gate_dispatch_fn(
             # cancelled the stages while this worker was waiting.
             batch = current_batch()
             if batch is not None:
-                batch.check()
+                # A run-level refusal must stop all stages before a
+                # waiting worker can acquire this slot and spend again.
+                return batch.run(lambda: dispatch_fn(*args, **kwargs))
             return dispatch_fn(*args, **kwargs)
     return _gated
 
@@ -2488,7 +2493,15 @@ def _run_concurrent_stages(
     # threads. A stage failure belongs to its future. An interruption of
     # the caller must wake every active VM before waiting for the stage
     # pools to drain their charges and stop queued reviews.
-    batches = [ReviewBatch() for _ in stages]
+    budget_stop: BaseException | None = None
+
+    def stop_for_budget(error: BaseException) -> None:
+        nonlocal budget_stop
+        budget_stop = error
+        for batch in batches:
+            batch.cancel(error)
+
+    batches = [ReviewBatch(on_budget_stop=stop_for_budget) for _ in stages]
     with ThreadPoolExecutor(max_workers=len(stages), thread_name_prefix="stage") as pool:
         try:
             futures = [
@@ -2501,6 +2514,9 @@ def _run_concurrent_stages(
                 batch.cancel(exc)
             raise
 
+    # A sibling woken by cancellation may be earlier in submission order.
+    if budget_stop is not None:
+        raise budget_stop
     first: BaseException | None = None
     for (name, _fn), future in zip(stages, futures):
         exc = future.exception()

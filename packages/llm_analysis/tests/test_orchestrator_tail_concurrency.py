@@ -95,8 +95,9 @@ class TestRunConcurrentStages:
         assert current_batch() is None
 
     def test_cancelled_stage_does_not_dispatch_after_gate_opens(self):
-        from core.sandbox.agent_vm.cancellation import ReviewBatch
         from concurrent.futures import CancelledError
+
+        from core.sandbox.agent_vm.cancellation import ReviewBatch
 
         batch = ReviewBatch()
 
@@ -110,6 +111,32 @@ class TestRunConcurrentStages:
         gated = _gate_dispatch_fn(lambda: pytest.fail("review started after interruption"), Gate())
         with pytest.raises(CancelledError):
             batch.run(gated)
+
+    def test_terminal_budget_stop_cancels_sibling_before_releasing_gate(self):
+        from core.llm.budget_errors import LLMBudgetExceededError
+
+        entered = threading.Event()
+        waiting = threading.Event()
+        stop = LLMBudgetExceededError("run limit")
+        calls = []
+
+        def review(name):
+            calls.append(name)
+            entered.set()
+            assert waiting.wait(5)
+            raise stop
+
+        gated = _gate_dispatch_fn(review, threading.BoundedSemaphore(1))
+
+        def sibling():
+            assert entered.wait(5)
+            waiting.set()
+            gated("queued")
+
+        with pytest.raises(LLMBudgetExceededError) as caught:
+            _run_concurrent_stages([("first", lambda: gated("first")), ("second", sibling)])
+        assert caught.value is stop
+        assert calls == ["first"]
 
     def test_stages_overlap(self):
         """All stages are in flight simultaneously: each blocks on a
