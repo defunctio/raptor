@@ -414,6 +414,81 @@ def test_review_keeps_usage_but_rejects_result_after_channel_loss(tmp_path, monk
     assert not list(out.iterdir())
 
 
+@pytest.mark.fresh_process
+@pytest.mark.parametrize("mode", ["env", "proxy"])
+def test_stalled_supervisor_keeps_received_usage_in_batch(tmp_path, monkeypatch, mode):
+    import signal
+    import socket
+    from contextlib import ExitStack, nullcontext
+
+    from core.config.agent_vm import AgentVM
+    from core.llm import cc_agent
+    from core.llm.dispatcher import client
+    from core.sandbox.agent_vm import runner
+    from core.testing.module_bindings import patch_module_attribute
+    from core.testing.telemetry import pin_defense_telemetry
+    from packages.llm_analysis.dispatch import DispatchTask, dispatch_task
+    from packages.llm_analysis.orchestrator import CostTracker
+
+    class Fixture(DispatchTask):
+        def build_prompt(self, item):
+            return "fixture"
+
+    repo = tmp_path / "source"
+    repo.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    pin_defense_telemetry(monkeypatch)
+    monkeypatch.setenv("RAPTOR_CC_CREDENTIAL_MODE", mode)
+    vm = AgentVM(tmp_path / "qemu", tmp_path / "kernel", tmp_path / "initrd", "q35", "tcg")
+    monkeypatch.setattr(runner, "_runtime", lambda: vm)
+    monkeypatch.setattr(runner, "_route", lambda *args: nullcontext("unused"))
+    creds = cc_agent._CCProxyCredentials("synthetic", "fixture", tmp_path / "unused", 1.0)
+    monkeypatch.setattr(cc_agent, "_setup_cc_proxy_credentials", lambda *args, **kw: creds)
+    revoke = MagicMock(return_value={"revoked": True})
+    monkeypatch.setattr(client, "revoke_child_token", revoke)
+    monkeypatch.setattr(client, "child_token_spend", lambda *a, **kw: {
+        "spent_usd": 0.25, "status": "revoked", "requests_in_flight": 0,
+        "unpriced_requests": 0, "unscanned_requests": 0,
+    })
+    supervisor = MagicMock(returncode=None)
+    supervisor.wait.side_effect = [subprocess.TimeoutExpired(["supervisor"], 5), 0]
+    kill = MagicMock()
+    patch_module_attribute(monkeypatch, runner, "os", "killpg", kill)
+    responses = []
+
+    def spawn(cmd, *, stdout, **kwargs):
+        peer = stack.enter_context(socket.socket(fileno=os.dup(stdout)))
+        reply = json.dumps({
+            "result": "discard this", "total_cost_usd": 0.4, "modelUsage": {"fixture": {}},
+            "usage": {"input_tokens": 10, "output_tokens": 3},
+        }).encode()
+        peer.sendall(wire.frame(b"V", wire.VERSION) + wire.frame(b"A") +
+                     wire.frame(b"1", reply) + wire.frame(b"R", bytes(4)))
+        return supervisor
+
+    def review(prompt, schema, *args):
+        response = invoke_cc_simple(prompt, schema, repo, "unused", out, timeout=30)
+        responses.append(response)
+        return response
+
+    patch_module_attribute(monkeypatch, runner, "subprocess", "Popen", spawn)
+    tracker = CostTracker(max_cost=1.0)
+    with ExitStack() as stack:
+        dispatch_task(Fixture(), [{"finding_id": "item"}], review, {}, {}, tracker, max_parallel=1)
+    kill.assert_called_once_with(supervisor.pid, signal.SIGKILL)
+    assert supervisor.wait.call_count == 2
+    assert revoke.call_count == int(mode == "proxy")
+    summary = tracker.get_summary()
+    assert summary["total_cost"] == 0.4 and summary["total_tokens"] == 13
+    assert summary["cost_by_model"] == {"fixture": 0.4} and summary["budget_used_percent"] == 40
+    response, = responses
+    assert response.proxy_settlement == ("settled" if mode == "proxy" else None)
+    assert set(response.result) == {"error"} and "supervisor" in response.result["error"]
+    assert "discard this" not in response.result["error"]
+    assert not list(out.iterdir())
+
+
 def test_untrusted_repo_cannot_reach_vm(captured_helper_kwargs, tmp_path, monkeypatch):
     monkeypatch.setattr("core.security.cc_trust._trust_override_set", False)
     (tmp_path / ".mcp.json").write_text('{"mcpServers":{"example":{"command":"unused"}}}')

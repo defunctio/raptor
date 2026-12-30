@@ -20,6 +20,8 @@ from core.config import agent_vm as config
 from core.sandbox import SandboxSetupError
 from core.sandbox.agent_vm import protocol as wire
 from core.sandbox.agent_vm import runner
+from core.sandbox.errors import AgentVMExecutionError
+from core.testing.module_bindings import patch_module_attribute
 from core.testing.proxy_scope import isolated_proxy_scope
 
 # Real launch admission seals key registration for the life of its process.
@@ -206,20 +208,47 @@ with runner._boot(None) as channel:
                 owner.kill()
 
 
-def test_stalled_supervisor_triggers_private_group_cleanup(image, monkeypatch):
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_stalled_supervisor_triggers_private_group_cleanup(image, monkeypatch, interrupted):
     spawn = Mock()
     proc = spawn.return_value
     proc.returncode = None
     proc.wait.side_effect = [subprocess.TimeoutExpired([], 5), 0]
     kill_group = Mock()
-    monkeypatch.setattr(runner, "subprocess", SimpleNamespace(
-        Popen=spawn, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE,
-    ))
-    monkeypatch.setattr(runner, "os", SimpleNamespace(getpid=os.getpid, killpg=kill_group))
-    with pytest.raises(subprocess.TimeoutExpired), runner._boot(config.AgentVM.discover()):
-        pass
+    patch_module_attribute(monkeypatch, runner, "subprocess", "Popen", spawn)
+    patch_module_attribute(monkeypatch, runner, "os", "killpg", kill_group)
+    expected = KeyboardInterrupt if interrupted else wire.ProtocolError
+    with pytest.raises(expected), runner._boot(config.AgentVM.discover()):
+        if interrupted:
+            raise KeyboardInterrupt
     kill_group.assert_called_once_with(proc.pid, signal.SIGKILL)
     assert proc.wait.call_count == 2
+
+
+@pytest.mark.parametrize("stalled", [True, False])
+def test_supervisor_teardown_failure_rejects_publication(image, monkeypatch, tmp_path, stalled):
+    from contextlib import ExitStack, nullcontext
+
+    target, output = tmp_path / "target", tmp_path / "out"
+    target.mkdir()
+    output.mkdir()
+    supervisor = Mock(returncode=None)
+    supervisor.wait.side_effect = [subprocess.TimeoutExpired([], 5), 0] if stalled else [1]
+
+    def spawn(cmd, *, stdout, **kwargs):
+        peer = stack.enter_context(socket.socket(fileno=os.dup(stdout)))
+        peer.sendall(_READY + wire.frame(b"1", b"metered") + wire.frame(b"F", b"report.md") +
+                     wire.frame(b"B", b"discard") + wire.frame(b"B") + _DONE)
+        return supervisor
+
+    patch_module_attribute(monkeypatch, runner, "subprocess", "Popen", spawn)
+    patch_module_attribute(monkeypatch, runner, "os", "killpg", Mock())
+    monkeypatch.setattr(runner, "_route", lambda *args: nullcontext("unused"))
+    with ExitStack() as stack, pytest.raises(AgentVMExecutionError, match="supervisor") as failure:
+        runner.run_agent_vm([wire.AGENT], target=target, output=output, env={}, prompt="fixture",
+                            caller_label="test", timeout=10, proxy_hosts=[])
+    assert failure.value.stdout == b"metered" and "metered" not in str(failure.value)
+    assert not list(output.iterdir())
 
 
 @pytest.fixture
