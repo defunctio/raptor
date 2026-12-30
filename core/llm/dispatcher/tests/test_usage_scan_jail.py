@@ -116,7 +116,7 @@ CORPUS: "list[tuple[bytes, bytes, bool, str | None]]" = [
      b'"cache_creation_input_tokens":8}}', True, None),
 ]
 
-_USAGE_KEYS = ("model", "input_tokens", "output_tokens",
+_USAGE_KEYS = ("model", "usage_complete", "input_tokens", "output_tokens",
                "cache_read_tokens", "cache_creation_tokens")
 
 
@@ -422,6 +422,7 @@ class TestParentRevalidation:
         b"[1, 2, 3]",
         b'"just a string"',
         json.dumps({"model": 5, **_HONEST_COUNTS}).encode(),
+        json.dumps({"usage_complete": 1, **_HONEST_COUNTS}).encode(),
         json.dumps({"model": None, **{**_HONEST_COUNTS,
                                       "input_tokens": True}}).encode(),
         json.dumps({"model": None, **{**_HONEST_COUNTS,

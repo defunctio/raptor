@@ -9,6 +9,7 @@ Transport concerns (command building, envelope parsing) are delegated to
 """
 
 import copy
+import json
 import logging
 import os
 import re
@@ -16,13 +17,16 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from core.json import dumps_artifact
+from core.llm.budget_errors import LLMBudgetExceededError
 from core.llm.cc_adapter import (
     CCDispatchConfig,
+    extract_envelope_metadata,
     parse_cc_freeform,
     parse_cc_structured,
 )
 from core.llm.cc_agent import GUEST_AGENT, AgentSpend, run_cc_agent
-from core.llm.cost import sanitize_iterations
+from core.llm.cost import sanitize_cost, sanitize_iterations
 from core.sandbox.errors import AgentVMExecutionError
 from core.security.log_sanitisation import (
     escape_nonprintable,
@@ -43,8 +47,32 @@ def _envelope_usage(stdout, stderr, ledger: AgentSpend) -> tuple[dict, float]:
     try:
         metadata = parse_cc_freeform(stdout or "", stderr or "")
     except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
-        metadata = {}
-    return metadata, ledger.reconcile(metadata.get("cost_usd", 0))
+        # A bad duration or error field must not discard a valid usage
+        # record. Keep only the transport fields, never the nested reply.
+        metadata = {"error": "invalid CLI envelope"}
+        try:
+            envelope = json.loads(stdout or "")
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            envelope = None
+        if isinstance(envelope, dict):
+            extract_envelope_metadata({
+                key: envelope.get(key) for key in ("total_cost_usd", "modelUsage", "usage")
+            }, metadata)
+    # These fields are saved outside the validated reply, including on
+    # timeout. Preserve valid billing data independently of each field.
+    # Bound each untrusted measurement before it can overflow a batch
+    # total. Use the signed 64-bit range for seconds, dollars and tokens.
+    # A guest can legitimately report more than its requested budget.
+    # The independent dispatcher ledger is never capped here.
+    for key in ("duration_seconds", "cost_usd"):
+        value = sanitize_cost(metadata.get(key))
+        metadata[key] = value if value < 2**63 else 0.0
+    model = metadata.get("analysed_by")
+    if isinstance(model, str) and not model.isprintable():
+        metadata["analysed_by"] = "claude-code"
+    count = sanitize_iterations(metadata.get("_tokens", 0))
+    metadata["_tokens"] = count if count < 2**63 else 0
+    return metadata, ledger.reconcile(metadata["cost_usd"])
 
 
 def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
@@ -164,7 +192,35 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
         return outcome(result={"error": f"OS error invoking sandbox: {e!r}"},
                        cost=ledger.reconcile())
 
+    # Set the metered result before interpreting untrusted reply contents.
+    # No parse, schema or debug-file failure can erase the confirmed charge.
     metadata, cost = _envelope_usage(proc.stdout, proc.stderr, ledger)
+    model = metadata.get("analysed_by", "claude-code" if proc.returncode == 0 else "")
+    response = outcome(
+        result={"error": "CC response processing failed"}, cost=cost,
+        tokens=sanitize_iterations(metadata.get("_tokens", 0)),
+        model=model if isinstance(model, str) else "",
+        duration=metadata.get("duration_seconds", 0),
+    )
+    try:
+        result, quality = _process_response(
+            proc, metadata, effective_schema, out_dir, _debug_tag,
+        )
+        # JSON accepts non-finite numbers and lone surrogates on input.
+        # Reject an unsavable payload here, before it can suppress the
+        # report for the whole batch, while retaining the metered error.
+        dumps_artifact(result, indent=None).encode("utf-8")
+        response.result, response.quality = result, quality
+    except LLMBudgetExceededError:
+        raise
+    except Exception:
+        # The exception can quote a private payload. Administrative stops
+        # and budget errors remain terminal and pass through.
+        logger.warning("CC response processing failed. Retaining usage.")
+    return response
+
+
+def _process_response(proc, metadata, effective_schema, out_dir, _debug_tag) -> tuple[dict, float]:
     if proc.returncode != 0:
         # Redact + defang stderr before embedding into the error
         # message — the CC child's env carries minted AWS session
@@ -180,12 +236,7 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
         result = {"error": f"exit code {proc.returncode}: {stderr_excerpt}"}
         write_debug(out_dir, f"dispatch_{_debug_tag}", proc.stdout,
                     proc.stderr, result)
-        model = metadata.get("analysed_by", "")
-        return outcome(
-            result=result, cost=cost,
-            tokens=sanitize_iterations(metadata.get("_tokens", 0)),
-            model=model if isinstance(model, str) else "",
-        )
+        return result, 1.0
 
     # Parse with debug-on-failure. Pre-fix `parse_cc_structured` /
     # `parse_cc_freeform` exceptions (malformed JSON, missing
@@ -196,15 +247,15 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
     # traceback. write_debug here gives them the raw
     # stdout/stderr to diagnose.
     try:
-        if schema:
+        if effective_schema:
             parsed = parse_cc_structured(proc.stdout, proc.stderr, "unknown")
         else:
             parsed = parse_cc_freeform(proc.stdout, proc.stderr)
-    except (ValueError, KeyError, TypeError, RecursionError, OverflowError) as e:
-        result = {"error": f"parse failure: {e!r}"}
+    except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+        result = {"error": "CC response parse failure"}
         write_debug(out_dir, f"dispatch_parse_{_debug_tag}", proc.stdout,
                     proc.stderr, result)
-        return outcome(result=result, cost=cost)
+        return result, 1.0
 
     # Analysis fields cannot supply transport usage or model attribution.
     for key in ("cost_usd", "_tokens", "analysed_by", "duration_seconds",
@@ -212,12 +263,9 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
         parsed.pop(key, None)
     if "error" in metadata:
         parsed = {"error": metadata["error"]}
-    tokens = sanitize_iterations(metadata.get("_tokens", 0))
-    model = metadata.get("analysed_by", "claude-code")
-    duration = metadata.get("duration_seconds", 0)
 
     quality = 1.0
-    if schema and isinstance(parsed, dict) and "error" not in parsed:
+    if effective_schema and isinstance(parsed, dict) and "error" not in parsed:
         from core.llm.response_validation import (
             unknown_response_fields,
             validate_structured_response,
@@ -258,8 +306,7 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
             logger.warning("Low-quality CC response (q=%.2f), incomplete: %s",
                            validated.quality, validated.incomplete)
 
-    return outcome(result=parsed, cost=cost, tokens=tokens, model=model,
-                   duration=duration, quality=quality)
+    return parsed, quality
 
 
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]")
