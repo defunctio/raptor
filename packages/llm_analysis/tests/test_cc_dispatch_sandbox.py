@@ -160,6 +160,82 @@ def test_zero_envelope_timeout_reports_unpriced_proxy_requests(tmp_path, monkeyp
     assert result.cost == 0 and result.proxy_settlement == "unpriced"
 
 
+@pytest.mark.parametrize("failure", ["duration", "timeout", "validation", "parse", "debug", "number"])
+def test_postprocessing_failure_preserves_paid_usage_and_pending_status(tmp_path, monkeypatch, failure):
+    from packages.llm_analysis import cc_dispatch
+
+    def fail(*args, **kwargs):
+        raise ValueError("private diagnostic")
+
+    def run(*args, ledger, **kwargs):
+        ledger.dispatcher_usd = 0.25
+        ledger.settlement = "pending"
+        data = {
+            "total_cost_usd": 0.40 if failure in ("duration", "timeout") else 0.10,
+            "modelUsage": {"fixture": {}},
+            "usage": {"input_tokens": 5, "output_tokens": 2},
+            "structured_output": {"cvss_score_estimate": 10**400 if failure == "number" else 5},
+        }
+        if failure in ("duration", "timeout"):
+            data["duration_ms"] = 10**400
+        stdout = json.dumps(data)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired([], 1, output=stdout.encode())
+        return subprocess.CompletedProcess([], int(failure == "debug"), stdout, "")
+
+    monkeypatch.setattr(cc_dispatch, "run_cc_agent", run)
+    if failure == "validation":
+        monkeypatch.setattr("core.llm.response_validation.validate_structured_response", fail)
+    elif failure == "parse":
+        monkeypatch.setattr(cc_dispatch, "parse_cc_structured", fail)
+    elif failure == "debug":
+        monkeypatch.setattr(cc_dispatch, "write_debug", fail)
+    schema = {"type": "object", "properties": {"cvss_score_estimate": {"type": ["number", "null"]}}}
+    result = invoke_cc_simple("fixture", schema, tmp_path, "unused", tmp_path)
+    assert result.cost == (0.40 if failure in ("duration", "timeout") else 0.25)
+    assert result.tokens == 7 and result.model == "fixture"
+    assert result.proxy_settlement == "pending"
+    assert "error" in result.result and "private diagnostic" not in str(result.result)
+    assert "cvss_score_estimate" not in result.result
+
+
+def test_paid_validation_failure_reaches_the_host_summary_once(tmp_path, monkeypatch):
+    from core.testing.telemetry import pin_defense_telemetry
+    from packages.llm_analysis import cc_dispatch
+    from packages.llm_analysis.dispatch import DispatchTask, dispatch_task
+    from packages.llm_analysis.orchestrator import CostTracker
+
+    class Fixture(DispatchTask):
+        def build_prompt(self, item):
+            return "fixture"
+
+        def get_schema(self, item):
+            return {"type": "object", "properties": {"label": {"type": "string"}}}
+
+    def run(*args, ledger, **kwargs):
+        ledger.dispatcher_usd = 0.25
+        ledger.settlement = "pending"
+        return subprocess.CompletedProcess([], 0, json.dumps({
+            "structured_output": {"label": "example"},
+            "total_cost_usd": 0.10, "usage": {"output_tokens": 7},
+        }), "")
+
+    def review(prompt, schema, *args):
+        return invoke_cc_simple(prompt, schema, tmp_path, "unused", tmp_path)
+
+    pin_defense_telemetry(monkeypatch)
+    monkeypatch.setattr(cc_dispatch, "run_cc_agent", run)
+    tracker = CostTracker()
+    with patch("core.llm.response_validation.validate_structured_response",
+               side_effect=RuntimeError("private diagnostic")):
+        row, = dispatch_task(Fixture(), [{"finding_id": "item"}], review, {}, {}, tracker)
+    assert "error" in row and "private diagnostic" not in str(row)
+    assert row["proxy_settlement"] == "pending" and row["cost_is_lower_bound"]
+    summary = tracker.get_summary()
+    assert summary["total_cost"] == 0.25 and summary["total_tokens"] == 7
+    assert summary["cost_is_lower_bound"] and summary["incomplete_proxy_settlements"] == {"pending": 1}
+
+
 @pytest.mark.fresh_process
 @pytest.mark.parametrize("mode", ["env", "proxy"])
 @pytest.mark.parametrize("end", ["eof", "guest-error", "cancel"])
