@@ -43,8 +43,9 @@ class AgentVM:
     machine: str
     accelerator: str
 
-    @classmethod
-    def discover(cls) -> AgentVM:
+    @staticmethod
+    def host_hypervisor() -> tuple[Path, str, str]:
+        """Resolve the native hypervisor independently of the guest image."""
         host = sys.platform
         arch = platform.machine().lower()
         if host not in {"linux", "darwin"} or arch not in {"x86_64", "arm64", "aarch64"}:
@@ -67,6 +68,11 @@ class AgentVM:
                 or info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID)
                 or not os.access(qemu, os.X_OK) or not info.st_size):
             raise ValueError("unsafe agent VM hypervisor ownership, permissions or file type")
+        return qemu, machine, accelerator
+
+    @classmethod
+    def discover(cls) -> AgentVM:
+        qemu, machine, accelerator = cls.host_hypervisor()
         image = Path(os.environ.get("RAPTOR_CC_VM_DIR") or Path.home() / ".config/raptor/agent-vm")
         if not image.is_absolute() or ".." in image.parts or image.is_symlink():
             raise ValueError("RAPTOR_CC_VM_DIR must be an absolute image directory")
