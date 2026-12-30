@@ -7,6 +7,7 @@ import json
 import math
 import os
 import resource
+import selectors
 import shutil
 import socket
 import statistics
@@ -40,6 +41,13 @@ REPORT = 4 * MIB
 clock = time.perf_counter
 
 
+class _TrialFailure(Exception):
+    """Only fixed phase labels may reach the command's public summary."""
+
+    def __init__(self, phase: str):
+        self.phase = phase
+
+
 def _require(ok: bool) -> None:
     if not ok:
         raise ValueError("incomplete or inconsistent VM benchmark")
@@ -56,26 +64,9 @@ def _stats(samples: list[float]) -> dict[str, float]:
 
 def _serve(server: socket.socket, streams: int, stopped: threading.Event) -> list[tuple[float, float]]:
     """Measure each complete round trip on the host's monotonic clock."""
-    barrier = threading.Barrier(streams, timeout=30)
-
-    def exchange(index: int, client: socket.socket) -> list[tuple[float, float]]:
-        samples = []
-        try:
-            with client.makefile("rb") as reader:
-                for step in range(ROUNDS):
-                    packet = bytes([index, step]) * (PACKET // 2)
-                    barrier.wait()
-                    start = clock()
-                    client.sendall(packet)
-                    _require(reader.read(PACKET) == packet)
-                    samples.append((start, clock()))
-        except BaseException:
-            barrier.abort()
-            raise
-        return samples
-
     clients: dict[int, socket.socket] = {}
-    with ExitStack() as stack:
+    samples = []
+    with ExitStack() as stack, selectors.DefaultSelector() as poll:
         server.settimeout(0.25)
         while len(clients) < streams:
             _require(not stopped.is_set())
@@ -88,9 +79,32 @@ def _serve(server: socket.socket, streams: int, stopped: threading.Event) -> lis
             header = client.recv(1)
             _require(len(header) == 1 and header[0] < streams and header[0] not in clients)
             clients[header[0]] = client
-        with ThreadPoolExecutor(max_workers=streams) as pool:
-            tasks = [pool.submit(exchange, index, client) for index, client in clients.items()]
-            return [sample for task in tasks for sample in task.result()]
+        # One host peer keeps every channel in flight without introducing a
+        # barrier and a scheduling dependency on 32 separate host threads.
+        for step in range(ROUNDS):
+            pending = {}
+            for index, client in clients.items():
+                packet = bytes([index, step]) * (PACKET // 2)
+                pending[client] = (clock(), packet)
+                client.sendall(packet)
+                poll.register(client, selectors.EVENT_READ, client)
+            deadline = clock() + 30
+            while pending:
+                ready = poll.select(max(0.0, deadline - clock()))
+                if not ready:
+                    raise TimeoutError
+                for key, _ in ready:
+                    client = key.data
+                    start, expected = pending[client]
+                    block = client.recv(len(expected))
+                    _require(bool(block) and expected.startswith(block))
+                    if len(block) == len(expected):
+                        samples.append((start, clock()))
+                        poll.unregister(client)
+                        del pending[client]
+                    else:
+                        pending[client] = (start, expected[len(block):])
+    return samples
 
 
 @contextmanager
@@ -181,12 +195,25 @@ def _trial(machine: AgentVM, root: Path, layout: str, streams: int) -> tuple[dic
                 )
                 end = clock()
                 cpu_end, child_end = _cpu()
+        except (Exception, SandboxSetupError) as error:
+            stage = next((s for s in ("reaped", "terminal", "report", "ready", "hello", "start")
+                          if s in stamps), "launch")
+            raise _TrialFailure("after_" + stage) from error
         finally:
             stopped.set()
-        samples = peer.result()
-    _require(result.returncode == 0 and len(samples) == ROUNDS * streams)
-    _require(result.stdout == "O" * (PIPE * ROUNDS) and result.stderr == "E" * (PIPE * ROUNDS))
-    _require((output / "transfer.txt").read_bytes() == b"0123456789abcdef" * (REPORT // 16))
+        try:
+            samples = peer.result()
+        except TimeoutError as error:
+            raise _TrialFailure("relay_timeout") from error
+        except (OSError, ValueError) as error:
+            raise _TrialFailure("relay_integrity") from error
+    if result.returncode != 0:
+        raise _TrialFailure("guest_exit")
+    if (len(samples) != ROUNDS * streams or result.stdout != "O" * (PIPE * ROUNDS)
+            or result.stderr != "E" * (PIPE * ROUNDS)):
+        raise _TrialFailure("stream_integrity")
+    if (output / "transfer.txt").read_bytes() != b"0123456789abcdef" * (REPORT // 16):
+        raise _TrialFailure("report_integrity")
     start, hello, ready, report, terminal, reaped = (
         stamps[k] for k in ("start", "hello", "ready", "report", "terminal", "reaped")
     )
@@ -277,6 +304,8 @@ def run(commit: str, repetitions: int, emulated: bool, qemu: Path | None) -> dic
             _require(acceptance._trusted(commit))
             return dict(summary, status="passed", accelerator=requested, protocol=declaration["protocol"],
                         integrity="verified", **metrics)
+    except _TrialFailure as failure:
+        return dict(summary, status="failed", phase=failure.phase)
     except (Exception, SandboxSetupError):
         # Keep local paths, child output and environment out of saved data.
         status = {"admission": "refused", "prerequisites": "unavailable"}.get(phase, "failed")

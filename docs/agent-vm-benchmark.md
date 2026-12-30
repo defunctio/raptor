@@ -26,7 +26,9 @@ Exit 0 means every job and integrity check passed. Exit 1 means a build
 or measurement failed, 2 indicates an unavailable prerequisite and 3
 means admission failed. The command writes progress to standard error.
 Only complete runs produce timing profiles on standard output. A failed
-run supplies no timings or cleanup claim.
+run supplies no timings or cleanup claim. The phase names the failed
+check or the last completed handshake step. Use the final progress
+line to identify the layout, stream count and repetition.
 
 ## Workload
 
@@ -34,7 +36,8 @@ Each repetition includes six boots. For each of two layouts (1,024 files
 of 1 KiB each and one 16 MiB file), run 1, 8 and 32 simultaneous streams.
 The last count follows the protocol limit. The guest checks every staged
 byte and the read-only grant. Each stream receives a distinct 4 KiB
-packet in each of 16 synchronized rounds. The guest verifies all packets
+packet in each of 16 synchronized rounds. A single host echo peer sends
+all requests before collecting the replies with a selector. The guest verifies all packets
 and writes 32 KiB each to stdout and stderr before echoing the packets.
 The host compares every reply, both 512 KiB output streams and the 4 MiB
 returned report. It checks supervisor exit and the absence of the guest
@@ -57,7 +60,7 @@ from the overall call time.
 | `report_ms` and `report_mib_s` | First file header through the terminal frame, before host publication |
 | `teardown_ms` | Terminal frame through supervisor reap |
 | `total_ms` | Entire runner call, including report publication |
-| `host_cpu_s` and `child_cpu_s` | Process CPU including echo threads, and waited child user plus system CPU during the runner call |
+| `host_cpu_s` and `child_cpu_s` | Process CPU including the echo peer, and waited child user plus system CPU during the runner call |
 | `host_peak_rss_mib`, `child_peak_rss_mib` | Process and waited-child high-water marks over the command. The pre-trial child peak includes the builder. These values are neither additive nor per-boot deltas. |
 
 Profiles give the median and nearest-rank 95th percentile. Latency pools

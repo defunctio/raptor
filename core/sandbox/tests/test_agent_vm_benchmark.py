@@ -90,7 +90,9 @@ def test_generated_profiles_count_all_rounds_and_repetitions(tmp_path, monkeypat
     assert str(tmp_path) not in json.dumps(data, allow_nan=False)
 
 
-@pytest.mark.parametrize("problem", ["untrusted", "count", "override", "native", "build", "mismatch", "run"])
+@pytest.mark.parametrize("problem", [
+    "untrusted", "count", "override", "native", "build", "mismatch", "run", "relay_timeout",
+])
 def test_refuse_incomplete_evidence_and_private_details(monkeypatch, problem):
     revision = "a" * 40
     monkeypatch.setattr(benchmark.acceptance, "_trusted", lambda commit: problem != "untrusted")
@@ -111,6 +113,8 @@ def test_refuse_incomplete_evidence_and_private_details(monkeypatch, problem):
         }))
 
     def measure(*args):
+        if problem == "relay_timeout":
+            raise benchmark._TrialFailure("relay_timeout") from TimeoutError("private")
         assert problem == "run"
         raise ValueError("private")
 
@@ -124,5 +128,5 @@ def test_refuse_incomplete_evidence_and_private_details(monkeypatch, problem):
         assert data["status"] == "unavailable"
     else:
         assert data["status"] == "failed"
-        assert data["phase"] == ("measurement" if problem == "run" else "build")
+        assert data["phase"] == {"run": "measurement", "relay_timeout": "relay_timeout"}.get(problem, "build")
     assert "private" not in json.dumps(data) and "profiles" not in data and "accelerator" not in data
