@@ -207,6 +207,30 @@ def _clear_prep_caches():
 class TestOrchestrate:
     """Test the main orchestrate() function routing."""
 
+    @pytest.mark.parametrize("failed", [True, False])
+    def test_incomplete_proxy_settlement_survives_reporting(self, tmp_path, capsys, failed):
+        from packages.llm_analysis.dispatch import DispatchResult
+
+        prep = _make_prep_report()
+        prep["results"][0].update(proxy_settlement="settled", cost_is_lower_bound=False)
+        report = tmp_path / "report.json"
+        report.write_text(json.dumps(prep))
+        response = {"error": "timeout"} if failed else _make_cc_result("finding-001")
+        result = DispatchResult(response, cost=0.0, proxy_settlement="unavailable")
+        with (
+            patch("core.sandbox.check_agent_vm_available", return_value=True),
+            patch("packages.llm_analysis.orchestrator.invoke_cc_simple", return_value=result),
+        ):
+            merged = orchestrate(prep_report_path=report, repo_path=tmp_path,
+                                 out_dir=tmp_path / "orch", no_exploits=True, no_patches=True)
+        row, = merged["results"]
+        assert row["proxy_settlement"] == "unavailable"
+        assert row["cost_is_lower_bound"] is True
+        summary = merged["orchestration"]["cost"]
+        assert summary["cost_is_lower_bound"] is True
+        assert summary["incomplete_proxy_settlements"]["unavailable"] >= 1
+        assert "lower bound" in capsys.readouterr().out
+
     @pytest.mark.parametrize("phase", ["probe", "review"])
     def test_terminal_budget_refusal_never_falls_back_to_vm(self, tmp_path, phase):
         from core.llm.budget_errors import LLMBudgetExceededError

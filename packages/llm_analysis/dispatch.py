@@ -121,6 +121,16 @@ class DispatchResult:
         self.resolved_model = resolved_model
 
 
+def _proxy_fields(result: DispatchResult | None) -> dict[str, Any]:
+    """Report the host ledger's state even for an error with zero known cost."""
+    status = getattr(result, "proxy_settlement", None)
+    if status in ("pending", "unavailable"):
+        return {"proxy_settlement": status, "cost_is_lower_bound": True}
+    if status == "settled":
+        return {"proxy_settlement": status}
+    return {}
+
+
 class DispatchTask:
     """Base class for parallel LLM dispatch tasks.
 
@@ -179,6 +189,9 @@ class DispatchTask:
     ) -> dict[str, Any]:
         """Post-process a single result. Default: return result dict with metadata."""
         out = dict(result.result)
+        out.pop("proxy_settlement", None)
+        out.pop("cost_is_lower_bound", None)
+        out.update(_proxy_fields(result))
         if result.cost > 0:
             out["cost_usd"] = result.cost
         if result.duration > 0:
@@ -508,7 +521,13 @@ def _dispatch_inner(
                 schema = task.get_schema(it)
                 with _throttle.acquire_sync():
                     batch.check()
-                    return dispatch_fn(prompt, schema, system_prompt, task.temperature, m)
+                    response = dispatch_fn(prompt, schema, system_prompt, task.temperature, m)
+                # Count each admission outcome once, even if the collector
+                # is interrupted or an abort later drains this as a straggler.
+                status = getattr(response, "proxy_settlement", None)
+                if status in ("pending", "unavailable"):
+                    cost_tracker.record_incomplete_settlement(status)
+                return response
 
             future = executor.submit(batch.run, _do_one)
             futures[future] = (model, item)
@@ -527,6 +546,7 @@ def _dispatch_inner(
             completed += 1
             elapsed = time.monotonic() - start
 
+            dispatch_result = None
             try:
                 dispatch_result = future.result()
                 payload = getattr(dispatch_result, "result", None)
@@ -716,7 +736,8 @@ def _dispatch_inner(
                     model_name = e.model_name
                 results.append({"finding_id": item_id, "error": err_str,
                                 "error_type": error_type,
-                                "analysed_by": model_name})
+                                "analysed_by": model_name,
+                                **_proxy_fields(dispatch_result)})
                 display = escape_nonprintable(task.get_item_display(item))
                 prefix = (
                     f"  [{task.name} {completed}/{total} "
@@ -940,7 +961,8 @@ def _dispatch_inner(
             error_type = _classify_error(err_str)
             results.append({"finding_id": item_id, "error": err_str,
                             "error_type": error_type,
-                            "analysed_by": model_name})
+                            "analysed_by": model_name,
+                            **_proxy_fields(dispatch_result)})
             # Record the straggler's failure telemetry exactly like
             # the drain loop would have (skip auth/network errors).
             if error_type not in ("auth", "timeout") and profile_name:

@@ -442,6 +442,26 @@ class TestGroupAnalysisTask:
 
 
 class TestDispatchTaskIntegration:
+    @pytest.mark.parametrize("settlement", ["pending", "unavailable", "settled", None])
+    @pytest.mark.parametrize("failed", [False, True])
+    def test_proxy_settlement_comes_only_from_host(self, settlement, failed):
+        tracker = CostTracker()
+        incomplete = settlement in ("pending", "unavailable")
+
+        def review(*args):
+            payload = {"error": "timeout"} if failed else {"content": "review"}
+            payload.update(proxy_settlement="forged", cost_is_lower_bound=not incomplete)
+            return DispatchResult(payload, cost=0 if failed else 0.25, proxy_settlement=settlement)
+
+        row, = dispatch_task(AnalysisTask(), [_make_finding("a")], review, {}, {}, tracker)
+        assert row.get("proxy_settlement") == settlement
+        assert row.get("cost_is_lower_bound", False) is incomplete
+        summary = tracker.get_summary()
+        assert summary["total_cost"] == (0 if failed else 0.25)
+        assert summary.get("cost_is_lower_bound", False) is incomplete
+        if incomplete:
+            assert summary["incomplete_proxy_settlements"] == {settlement: 1}
+
     @pytest.mark.parametrize("terminal", ["interrupt", "setup", "budget"])
     def test_terminal_exit_stops_active_channel_cancels_queue_and_keeps_costs(
         self, monkeypatch, terminal,
@@ -472,7 +492,8 @@ class TestDispatchTaskIntegration:
                     entered.set()
                     assert host.recv(1) == b""
                     closed.set()
-                    return DispatchResult({"error": "interrupted"}, cost=0.25, tokens=11)
+                    return DispatchResult({"error": "interrupted"}, cost=0.25, tokens=11,
+                                          proxy_settlement="pending")
             assert entered.wait(5)
             raise error
 
@@ -494,6 +515,7 @@ class TestDispatchTaskIntegration:
         assert len(calls) == (1 if terminal == "interrupt" else 2)
         assert tracker.total_cost == 0.25
         assert tracker.get_summary()["total_tokens"] == 11
+        assert tracker.get_summary()["incomplete_proxy_settlements"] == {"pending": 1}
         assert current_batch() is None
 
     @pytest.mark.parametrize("terminal", [True, False])
@@ -2200,6 +2222,17 @@ class TestAbortStragglerSweep:
         assert len(calls) == 4
         assert len(results) == 4
         return results, calls, drained, telemetry
+
+    @pytest.mark.parametrize("failed", [True, False])
+    def test_abort_straggler_preserves_proxy_settlement(self, failed):
+        def review(prompt):
+            payload = {"error": "timed out"} if failed else {"content": "done"}
+            return DispatchResult(payload, cost=0.5, proxy_settlement="pending")
+
+        results, *_ = self._run_abort_scenario(review)
+        paid, = [r for r in results if r["finding_id"] == "f-003"]
+        assert paid["proxy_settlement"] == "pending"
+        assert paid["cost_is_lower_bound"] is True
 
     def test_abort_straggler_failure_keeps_telemetry_and_real_row(self):
         def _fail(prompt):

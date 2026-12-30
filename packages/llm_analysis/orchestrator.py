@@ -57,6 +57,12 @@ class CostTracker:
         self._thinking_tokens = 0
         self._max_cost = max_cost  # 0 = no limit
         self._per_model: dict[str, float] = {}
+        self._incomplete_settlements: Counter[str] = Counter()
+
+    def record_incomplete_settlement(self, status: str) -> None:
+        """A later successful job cannot close a previous job's ledger."""
+        with self._lock:
+            self._incomplete_settlements[status] += 1
 
     def add_cost(self, model_name: str, cost: float, tokens: int = 0,
                  thinking_tokens: int = 0) -> None:
@@ -211,6 +217,9 @@ class CostTracker:
             }
             if self._thinking_tokens > 0:
                 summary["thinking_tokens"] = self._thinking_tokens
+            if self._incomplete_settlements:
+                summary["cost_is_lower_bound"] = True
+                summary["incomplete_proxy_settlements"] = dict(self._incomplete_settlements)
             return summary
 
 
@@ -2166,7 +2175,9 @@ def orchestrate(
         else:
             parts.append(f"{orch['findings_failed']} failed")
     parts.append(f"{_format_elapsed(orch['elapsed_seconds'])} elapsed")
-    if cost_total > 0:
+    if cost_summary.get("cost_is_lower_bound"):
+        parts.append(f"${cost_total:.2f} lower bound (incomplete proxy settlement)")
+    elif cost_total > 0:
         parts.append(f"${cost_total:.2f}")
 
     print(f"\n  Orchestration complete{model_str}: {', '.join(parts)}")
@@ -2783,6 +2794,11 @@ def _merge_results(
     for finding in results:
         fid = finding.get("finding_id")
         cc = cc_by_id.get(fid)
+        # Prep rows cannot supply settlement for a later host dispatch.
+        for field in ("proxy_settlement", "cost_is_lower_bound"):
+            finding.pop(field, None)
+            if cc is not None and field in cc:
+                finding[field] = cc[field]
         if cc is None or "error" in cc:
             if cc is None:
                 # Never dispatched (cap / dedup / chokepoint

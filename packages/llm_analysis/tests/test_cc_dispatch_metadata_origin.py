@@ -10,6 +10,7 @@ def test_cc_metadata_ignores_inner_claims_and_keeps_outer_usage(
 ):
 
     inner = {"finding_id": "owned", "is_true_positive": True, "cost_usd": 999,
+             "proxy_settlement": "settled", "cost_is_lower_bound": False,
              "_tokens": 999, "analysed_by": "spoofed-model", "duration_seconds": 999}
     outputs = iter((
         {"structured_output": inner},

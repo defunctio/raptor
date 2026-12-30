@@ -196,7 +196,8 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
         return outcome(result=result, cost=cost)
 
     # Analysis fields cannot supply transport usage or model attribution.
-    for key in ("cost_usd", "_tokens", "analysed_by", "duration_seconds"):
+    for key in ("cost_usd", "_tokens", "analysed_by", "duration_seconds",
+                "proxy_settlement", "cost_is_lower_bound"):
         parsed.pop(key, None)
     if "error" in metadata:
         parsed = {"error": metadata["error"]}
