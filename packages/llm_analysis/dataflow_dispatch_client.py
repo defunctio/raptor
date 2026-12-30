@@ -16,6 +16,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+from core.llm.budget_errors import is_budget_exceeded_error
 from core.llm.coerce import structured_result
 from core.llm.cost import sanitize_iterations
 
@@ -92,19 +93,28 @@ class DispatchClient:
         the model is fixed at construction time per the orchestrator's
         role resolution. `kwargs` are also ignored.
 
-        Returns the result dict on success, or None on any failure
-        (exception, missing result attribute, error in payload). Never
-        raises — hypothesis_validation's runner.validate is documented
-        to handle None as "LLM did not return a usable response."
+        Ordinary call failures return None. A terminal budget stop
+        must reach the orchestrator before it dispatches further work.
         """
         try:
             response = self._dispatch_fn(
                 prompt, schema, system_prompt, self._temperature, self._model,
             )
-        except Exception as e:  # noqa: BLE001 — fail-open: any dispatch failure means "no verdict"
+        except Exception as e:  # noqa: BLE001 — ordinary failures mean no verdict
+            if is_budget_exceeded_error(e):
+                raise
             logger.warning("dispatch_fn raised during dataflow validation: %s", e)
             return None
 
+        # This adapter calls the dispatcher directly, outside the batch
+        # collector. An incomplete ledger matters even at zero known cost.
+        status = getattr(response, "proxy_settlement", None)
+        if status in ("pending", "unavailable"):
+            record = getattr(self._cost_tracker, "record_incomplete_settlement", None)
+            if callable(record):
+                record(status)
+            else:
+                logger.warning("Incomplete validation charge. The recorded cost is a lower bound.")
         cost = getattr(response, "cost", 0.0) or 0.0
         tokens = sanitize_iterations(getattr(response, "tokens", 0))
         thinking_tokens = sanitize_iterations(getattr(response, "thinking_tokens", 0))

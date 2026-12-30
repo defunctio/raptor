@@ -23,6 +23,8 @@ import logging
 from dataclasses import replace
 from typing import Any, Protocol
 
+from core.llm.budget_errors import is_budget_exceeded_error
+
 from .adapters.base import ToolAdapter, ToolEvidence
 from .hypothesis import Hypothesis
 from .iteration import IterationStalled, IterationStep, must_progress
@@ -446,7 +448,9 @@ def _ask_llm_to_select_tool(
             system_prompt=system,
             task_type=task_type,
         )
-    except Exception:
+    except Exception as exc:
+        if is_budget_exceeded_error(exc):
+            raise
         return None
     return _extract_data(response)
 
@@ -482,7 +486,9 @@ def _evaluate_with_refinement(
             schema=_EVALUATION_SCHEMA,
             task_type=task_type,
         )
-    except Exception:
+    except Exception as exc:
+        if is_budget_exceeded_error(exc):
+            raise
         if not evidence.success:
             return (
                 "inconclusive",
