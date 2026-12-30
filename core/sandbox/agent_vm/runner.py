@@ -77,22 +77,33 @@ def _boot(vm: AgentVM) -> Iterator[socket.socket]:
             env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LANG": "C"},
             stdin=subprocess.PIPE, stdout=child.fileno(), stderr=subprocess.DEVNULL,
         )
+        completed = False
         try:
             child.close()
             yield host
+            completed = True
         finally:
             try:
                 assert proc.stdin is not None
                 proc.stdin.close()
-                proc.wait(timeout=5)
-            except BaseException:
+                status = proc.wait(timeout=5)
+            except BaseException as exc:
                 # Even a wedged supervisor cannot hold teardown open. Only
                 # this job's private process group can receive the signal.
                 if proc.returncode is None:
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
-                raise
+                if not isinstance(exc, subprocess.TimeoutExpired):
+                    raise
+                # Do not mask an active cancellation, timeout or boot error.
+                # After a terminal frame, fail before report publication and
+                # retain the captured envelope through the protocol handler.
+                if completed:
+                    raise wire.ProtocolError("VM supervisor teardown timed out") from exc
+            else:
+                if completed and status != 0:
+                    raise wire.ProtocolError("VM supervisor exited abnormally")
 
 
 def check_child_socket(dispatcher: Path) -> None:
