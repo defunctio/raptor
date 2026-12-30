@@ -17,6 +17,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from core.json import dumps_artifact
 from core.llm.budget_errors import LLMBudgetExceededError
 from core.llm.cc_adapter import (
     CCDispatchConfig,
@@ -25,7 +26,7 @@ from core.llm.cc_adapter import (
     parse_cc_structured,
 )
 from core.llm.cc_agent import GUEST_AGENT, AgentSpend, run_cc_agent
-from core.llm.cost import sanitize_iterations
+from core.llm.cost import sanitize_cost, sanitize_iterations
 from core.sandbox.errors import AgentVMExecutionError
 from core.security.log_sanitisation import (
     escape_nonprintable,
@@ -57,6 +58,17 @@ def _envelope_usage(stdout, stderr, ledger: AgentSpend) -> tuple[dict, float]:
             extract_envelope_metadata({
                 key: envelope.get(key) for key in ("total_cost_usd", "modelUsage", "usage")
             }, metadata)
+    # These fields are saved outside the validated reply, including on
+    # timeout. Preserve valid billing data independently of each field.
+    duration = metadata.get("duration_seconds")
+    metadata["duration_seconds"] = sanitize_cost(duration)
+    model = metadata.get("analysed_by")
+    if isinstance(model, str) and not model.isprintable():
+        metadata["analysed_by"] = "claude-code"
+    count = sanitize_iterations(metadata.get("_tokens", 0))
+    # A usage count outside signed 64-bit range cannot be a real guest
+    # measurement. Never let summing malformed counts break report encoding.
+    metadata["_tokens"] = count if count.bit_length() <= 63 else 0
     return metadata, ledger.reconcile(metadata.get("cost_usd", 0))
 
 
@@ -188,9 +200,14 @@ def invoke_cc_simple(prompt, schema, repo_path, claude_bin, out_dir,
         duration=metadata.get("duration_seconds", 0),
     )
     try:
-        response.result, response.quality = _process_response(
+        result, quality = _process_response(
             proc, metadata, effective_schema, out_dir, _debug_tag,
         )
+        # JSON accepts non-finite numbers and lone surrogates on input.
+        # Reject an unsavable payload here, before it can suppress the
+        # report for the whole batch, while retaining the metered error.
+        dumps_artifact(result, indent=None).encode("utf-8")
+        response.result, response.quality = result, quality
     except LLMBudgetExceededError:
         raise
     except Exception:

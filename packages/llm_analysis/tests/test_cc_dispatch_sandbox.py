@@ -236,6 +236,74 @@ def test_paid_validation_failure_reaches_the_host_summary_once(tmp_path, monkeyp
     assert summary["cost_is_lower_bound"] and summary["incomplete_proxy_settlements"] == {"pending": 1}
 
 
+@pytest.mark.parametrize("duration,expected", [
+    ("1e309", None), ("-1e309", None), ("NaN", None), ("1000", 1.0),
+])
+def test_nonfinite_guest_duration_does_not_lose_the_metered_report(
+    tmp_path, monkeypatch, duration, expected,
+):
+    from core.json import save_json
+    from core.testing.telemetry import pin_defense_telemetry
+    from packages.llm_analysis import cc_dispatch
+    from packages.llm_analysis.dispatch import DispatchTask, dispatch_task
+    from packages.llm_analysis.orchestrator import CostTracker
+
+    class Fixture(DispatchTask):
+        def build_prompt(self, item):
+            return "fixture"
+
+    def run(*args, ledger, **kwargs):
+        ledger.dispatcher_usd = 0.25
+        ledger.settlement = "pending"
+        stdout = ('{"result":"ok","duration_ms":' + duration +
+                  ',"total_cost_usd":0.1,"usage":{"output_tokens":7}}')
+        return subprocess.CompletedProcess([], 0, stdout, "")
+
+    def review(prompt, schema, *args):
+        return invoke_cc_simple(prompt, schema, tmp_path, "unused", tmp_path)
+
+    pin_defense_telemetry(monkeypatch)
+    monkeypatch.setattr(cc_dispatch, "run_cc_agent", run)
+    tracker = CostTracker()
+    rows = dispatch_task(Fixture(), [{"finding_id": "item"}], review, {}, {}, tracker)
+    report = tmp_path / "report.json"
+    save_json(report, {"results": rows, "orchestration": {"cost": tracker.get_summary()}})
+    saved = json.loads(report.read_bytes())
+    row, = saved["results"]
+    assert row["content"] == "ok" and row.get("duration_seconds") == expected
+    assert row["proxy_settlement"] == "pending" and row["cost_is_lower_bound"]
+    summary = saved["orchestration"]["cost"]
+    assert summary["total_cost"] == 0.25 and summary["total_tokens"] == 7
+    assert summary["cost_is_lower_bound"] and summary["incomplete_proxy_settlements"] == {"pending": 1}
+
+
+@pytest.mark.parametrize("field", ["reply", "label", "usage"])
+def test_unserializable_guest_data_cannot_block_host_accounting(tmp_path, monkeypatch, field):
+    from core.json import save_json
+    from packages.llm_analysis import cc_dispatch
+    from packages.llm_analysis.dispatch import DispatchTask
+
+    def run(*args, ledger, **kwargs):
+        ledger.dispatcher_usd = 0.25
+        ledger.settlement = "pending"
+        data = {
+            "result": {"unknown": [float("inf")]} if field == "reply" else "ok",
+            "modelUsage": {"\ud800" if field == "label" else "fixture": {}},
+            "usage": {"input_tokens": 10**100, "output_tokens": 10**100}
+                     if field == "usage" else {"output_tokens": 7},
+        }
+        return subprocess.CompletedProcess([], 0, json.dumps(data), "")
+
+    monkeypatch.setattr(cc_dispatch, "run_cc_agent", run)
+    response = invoke_cc_simple("fixture", None, tmp_path, "unused", tmp_path)
+    row = DispatchTask().process_result({}, response)
+    save_json(tmp_path / "report.json", {"row": row, "tokens": response.tokens})
+    assert response.cost == 0.25 and response.proxy_settlement == "pending"
+    assert response.tokens == (0 if field == "usage" else 7)
+    if field == "reply":
+        assert "error" in row and "content" not in row
+
+
 @pytest.mark.fresh_process
 @pytest.mark.parametrize("mode", ["env", "proxy"])
 @pytest.mark.parametrize("end", ["eof", "guest-error", "cancel"])
