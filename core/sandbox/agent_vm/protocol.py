@@ -15,7 +15,7 @@ import struct
 import time
 from collections.abc import Callable
 
-VERSION = b"raptor-agent-vm/3"
+VERSION = b"raptor-agent-vm/4"
 PROBE_VERSION = VERSION + b"/probe"
 AGENT = "/usr/local/bin/claude"
 RAPTOR = "/opt/raptor"
@@ -28,19 +28,22 @@ MAX_STREAM = 16 * 1024 * 1024
 REPORT_SUFFIXES = (".json", ".md", ".txt", ".jsonl", ".csv")
 RUN_RECORD = ".raptor-run.json"
 RESERVED = frozenset({
+    ".audit", ".sandbox-denials.jsonl", ".sandbox-observe.jsonl",
     "proxy-events.jsonl", "proxy-events.count.json", "cc-proxy-spend.json",
     "credential-posture.json", "sandbox-summary.json", "sandbox-events.jsonl",
     "sandbox-audit-degraded.json", "egress-summary.json", "sandbox-activity.txt",
     "sandbox-activity.jsonl", "sandbox-activity-summary.json", "sandbox-triage.json",
-    "events.jsonl", "dispatch-child-tail.log", "agent-vm.jsonl",
+    "sandbox-triage-deep.json", "events.jsonl", "dispatch-child-tail.log", "agent-vm.jsonl",
 })
 # A skill may consume these handoffs when staged by the parent. It cannot
 # manufacture one on the host if the operator did not supply it.
-HOST_FILES = RESERVED | {
+# Inventory frames minted with a guest key have no authority on the
+# host. Neither a project nor a standalone run accepts guest copies.
+INVENTORY_FILES = frozenset({"checklist.json", "checklist"})
+HOST_FILES = RESERVED | INVENTORY_FILES | {
     "pipeline-config-overrides.json", "parent-checklist-pointer.json",
     "selected-findings.json", "validate-postpass.json",
 }
-INVENTORY_FILES = frozenset({"checklist.json", "checklist"})
 MAX_CONNECTIONS = 32
 MAX_PENDING = 4 * 1024 * 1024
 # tag, connection number (zero outside the relay), payload length

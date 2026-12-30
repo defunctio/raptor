@@ -198,8 +198,7 @@ def run_agent_vm(
             # Reading a signed inventory can acquire a verification key.
             # Complete that operation before freezing the child exclusions.
             projects = prepare_checklists(roots, target, denied, deadline)
-            project_output = output is not None and output in projects.slots
-            result = Result(allow_reports=output is not None, project_output=project_output)
+            result = Result(allow_reports=output is not None)
             file_target = stat.S_ISREG(os.fstat(roots[target]).st_mode)
             args = cmd[1:]
             if file_target:
@@ -211,7 +210,6 @@ def run_agent_vm(
             job = json.dumps({
                 "args": args, "env": env, "prompt": prompt,
                 "file_target": str(target) if file_target else None,
-                "project_output": project_output,
                 "system_prompt": system_prompt, "timeout": timeout,
                 "roots": [str(p) for p in roots], "output": str(output) if output else None,
             }, ensure_ascii=False).encode()

@@ -110,8 +110,25 @@ def test_parent_policy_can_be_staged_but_never_published_by_guest(tmp_path):
     staged = {data.decode() for tag, data in snapshot(tmp_path) if tag == b"B"}
     assert staged == {
         "pipeline-config-overrides.json", "parent-checklist-pointer.json",
-        "selected-findings.json", "validate-postpass.json",
+        "selected-findings.json", "validate-postpass.json", "checklist.json", "checklist",
     }
+
+
+def test_explicit_prior_run_grants_no_current_or_legacy_audit_evidence(tmp_path):
+    from core.sandbox.evidence import AUDIT_SUBDIR
+
+    (tmp_path / wire.RUN_RECORD).write_text("host")
+    (tmp_path / "selected-findings.json").write_text("selected")
+    for audit in (AUDIT_SUBDIR, AUDIT_SUBDIR.upper()):
+        directory = tmp_path / audit
+        directory.mkdir(exist_ok=True)
+        (directory / "private.jsonl").write_text("audit")
+    for name in (".sandbox-denials.jsonl", ".sandbox-observe.jsonl",
+                 "sandbox-triage-deep.json", "SANDBOX-TRIAGE-DEEP.json"):
+        (tmp_path / name).write_text("parent")
+        with pytest.raises(wire.ProtocolError):
+            transfer.Result(allow_reports=True).receive(b"F", name.encode())
+    assert [data for tag, data in snapshot(tmp_path) if tag == b"B"] == [b"selected"]
 
 
 def test_validation_finalizer_evidence_does_not_drop_valid_reports(tmp_path, monkeypatch):
@@ -128,6 +145,7 @@ def test_validation_finalizer_evidence_does_not_drop_valid_reports(tmp_path, mon
     assert (work / "sandbox-activity.txt").is_file()
     (work / "validation-report.md").write_text("complete")
     (work / "SANDBOX-TRIAGE.JSON").write_text("guest-only")
+    (work / "sandbox-triage-deep.json").write_text("guest-only")
     (work / "proxy-events.jsonl").mkdir()
     (work / "proxy-events.jsonl" / "file.md").write_text("guest-only")
     result = transfer.Result(allow_reports=True)
@@ -140,35 +158,39 @@ def test_validation_finalizer_evidence_does_not_drop_valid_reports(tmp_path, mon
     assert (out / "validation-report.md").read_text() == "complete"
 
 
-def test_project_checklist_rebuild_never_collides_with_reports(tmp_path, monkeypatch):
+@pytest.mark.parametrize("project", [False, True])
+def test_guest_checklist_rebuild_never_collides_with_reports(tmp_path, monkeypatch, project):
     from core.sandbox.agent_vm import guest
 
     root = tmp_path / "work"
     host = tmp_path / "run"
     host.mkdir()
-    (host / "checklist.json").symlink_to("../checklist.json")
+    if project:
+        (host / "checklist.json").symlink_to("../checklist.json")
     monkeypatch.setattr(guest, "_withhold_run_record", lambda output: None)
     monkeypatch.setattr(guest.os, "chown", lambda *args: None)
     monkeypatch.setattr(guest, "_expect", lambda *args: b"")
     staged = guest._stage(-1, {
         "roots": [str(root)], "output": str(root), "system_prompt": None,
-        "file_target": None, "project_output": True,
+        "file_target": None,
     })
     (root / "checklist.json").write_text("rebuilt")
     (root / "checklist").mkdir()
     (root / "checklist" / "index.json").write_text("rebuilt")
     (root / "validation-report.md").write_text("ok")
-    result = transfer.Result(allow_reports=True, project_output=True)
+    result = transfer.Result(allow_reports=True)
     monkeypatch.setattr(guest, "_send", lambda fd, tag, data=b"": result.receive(tag, data))
     guest._export(-1, root, staged)
     result.receive(b"R", bytes(4))
     with owned_fd(transfer.open_root(host)) as fd:
         result.publish(fd)
     assert (host / "validation-report.md").read_text() == "ok"
-    assert (host / "checklist.json").is_symlink() and not (host / "checklist").exists()
+    assert (host / "checklist.json").is_symlink() is project
+    assert not (host / "checklist.json").is_file()
+    assert not (host / "checklist").exists()
     for name in (b"checklist.json", b"Checklist/index.json"):
-        with pytest.raises(wire.ProtocolError, match="inventory"):
-            transfer.Result(allow_reports=True, project_output=True).receive(b"F", name)
+        with pytest.raises(wire.ProtocolError):
+            transfer.Result(allow_reports=True).receive(b"F", name)
 
 
 @pytest.mark.parametrize("limit", ["MAX_INPUT", "MAX_ENTRIES"])

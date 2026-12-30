@@ -400,7 +400,6 @@ def test_pinned_project_inventory_is_input_only(machine, tmp_path, monkeypatch, 
     (tmp_path / "private.md").write_text("unrelated")
     reply = _READY + wire.frame(b"F", b"validation-report.md") + wire.frame(b"B", b"ok")
     machine.run(reply + wire.frame(b"B") + _DONE, context_dirs=(prior,))
-    assert json.loads(machine.received[0][1])["project_output"] is True
     contents = [body for tag, body in machine.received if tag == b"B" and body != b"contents"]
     assert [json.loads(data) for data in contents] == ([] if layout == "absent" else [doc, doc])
     assert (machine.output / "checklist.json").is_symlink()
@@ -439,9 +438,10 @@ def test_unverified_project_checklist_cannot_reach_guest(machine, tmp_path, monk
     assert not any(tag == b"G" or b"synthetic" in data for tag, data in machine.received)
 
 
-def test_wrong_handshake_gets_no_job(machine):
+@pytest.mark.parametrize("version", [wire.PROBE_VERSION, b"raptor-agent-vm/3"])
+def test_wrong_handshake_gets_no_job(machine, version):
     with pytest.raises(SandboxSetupError, match="handshake"):
-        machine.run(wire.frame(b"V", wire.PROBE_VERSION))
+        machine.run(wire.frame(b"V", version))
     assert machine.stopped and not machine.received
 
 

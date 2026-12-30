@@ -313,9 +313,8 @@ def _name_key(path: Path) -> str:
 class Result:
     """Treat even root in the guest as hostile. No archive extraction on the host."""
 
-    def __init__(self, *, allow_reports: bool, project_output: bool = False) -> None:
+    def __init__(self, *, allow_reports: bool) -> None:
         self.allow_reports = allow_reports
-        self.project_output = project_output
         self.stdout = bytearray()
         self.stderr = bytearray()
         self.status: int | None = None
@@ -344,8 +343,6 @@ class Result:
             stream.extend(data)
         elif tag == b"F" and self.allow_reports:
             path = _report_path(data)
-            if self.project_output and path.parts[0].casefold() in wire.INVENTORY_FILES:
-                raise wire.ProtocolError("refused VM project inventory write")
             key = _name_key(path)
             if key in self._names or len(self._names) >= MAX_REPORTS:
                 raise wire.ProtocolError("duplicate or excessive VM reports")

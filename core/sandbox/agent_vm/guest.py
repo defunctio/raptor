@@ -104,10 +104,6 @@ def _stage(fd: int, job: dict) -> set[Path]:
         if output and path.is_relative_to(output):
             staged.add(path)
     if output:
-        if job["project_output"]:
-            # A first project run may rebuild an absent checklist. Neither
-            # that copy nor a newly sharded layout is a publishable report.
-            staged.update(output / name for name in wire.INVENTORY_FILES)
         _withhold_run_record(output)
         os.chown(output, _UID, _UID)
     if job["system_prompt"]:

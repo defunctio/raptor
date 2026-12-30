@@ -70,6 +70,7 @@ def guest(monkeypatch, tmp_path):
             "message": message, "target": str(target),
             "private": [str(p) for p in private],
             "run": bool(kwargs.get("output")),
+            "fresh_inventory": kwargs.pop("fresh_inventory", False),
             "hang": kwargs.pop("hang", False),
         }
         return runner.run_agent_vm(
@@ -84,8 +85,8 @@ def guest(monkeypatch, tmp_path):
     assert outside.read_text() == "private"
 
 
-@pytest.mark.parametrize("project", [False, True], ids=["standalone", "project"])
-def test_guest_with_child_route(guest, tmp_path, short_sock_dir, monkeypatch, project):
+@pytest.mark.parametrize("layout", ["standalone", "project", "fresh"])
+def test_guest_with_child_route(guest, tmp_path, short_sock_dir, monkeypatch, layout):
     from core.inventory import save_checklist
     from core.run import pin
 
@@ -96,13 +97,16 @@ def test_guest_with_child_route(guest, tmp_path, short_sock_dir, monkeypatch, pr
     record.write_text("host-only")
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     inventory = {"target_path": str(tmp_path / "target"), "files": [{"path": "source.txt"}]}
+    project = layout == "project"
+    fresh = layout == "fresh"
     slot = (tmp_path if project else output) / "checklist.json"
-    save_checklist(slot.parent, inventory)
+    if not fresh:
+        save_checklist(slot.parent, inventory)
     if project:
         monkeypatch.setattr(pin, "pin_project_dir", lambda run: tmp_path)
         (output / slot.name).symlink_to("../checklist.json")
     lock = slot.with_suffix(".lock")
-    before = slot.read_bytes(), lock.read_bytes()
+    before = None if fresh else (slot.read_bytes(), lock.read_bytes())
     entries = set(output.iterdir())
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(str(path))
@@ -119,7 +123,7 @@ def test_guest_with_child_route(guest, tmp_path, short_sock_dir, monkeypatch, pr
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(reply)
             try:
-                proc = guest("ping", dispatcher=path, output=output)
+                proc = guest("ping", dispatcher=path, output=output, fresh_inventory=fresh)
                 future.result()
             finally:
                 # Also release accept() if the machine refused to boot.
@@ -137,7 +141,10 @@ def test_guest_with_child_route(guest, tmp_path, short_sock_dir, monkeypatch, pr
     }
     assert set(output.iterdir()) == entries | {output / "report.md"}
     assert (output / slot.name).is_symlink() is project
-    assert (slot.read_bytes(), lock.read_bytes()) == before
+    if fresh:
+        assert not slot.exists() and not lock.exists()
+    else:
+        assert (slot.read_bytes(), lock.read_bytes()) == before
     assert record.read_text() == "host-only"
     assert (output / "report.md").read_text() == "guest report"
 
