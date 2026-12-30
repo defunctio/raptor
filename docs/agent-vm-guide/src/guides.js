@@ -1,0 +1,119 @@
+const guideSections=[
+ {name:'Architecture',icon:'Layers3',title:'Who controls the machine?',source:'core/llm/cc_agent.py'},
+ {name:'Wire protocol',icon:'Binary',title:'One cable, many messages',source:'core/sandbox/agent_vm/protocol.py'},
+ {name:'Credentials',icon:'LockKeyhole',title:'How the agent calls a model',source:'core/llm/cc_agent.py'},
+ {name:'Setup & tests',icon:'SquareTerminal',title:'Build and verify a guest',source:'docs/agent-vm.md'},
+ {name:'Limits',icon:'Gauge',title:'What fits through the boundary?',source:'core/sandbox/agent_vm/transfer.py'}
+];
+const guideNote=text=>`<div class="note">${ico('CircleAlert',18)}<p>${text}</p></div>`;
+const command=text=>`<div class="command"><code>${safe(text)}</code><button class="icon" data-copy aria-label="Copy command" title="Copy command">${ico('Copy',17)}</button></div>`;
+async function copyText(btn){
+ const text=btn.previousElementSibling.innerText;
+ try{await navigator.clipboard.writeText(text);toast('Command copied')}
+ catch(e){const r=document.createRange();r.selectNodeContents(btn.previousElementSibling);getSelection().removeAllRanges();getSelection().addRange(r);toast('Command selected. Use Copy.')}
+}
+const toggleRow=(choices,sel,attr)=>`<div class="switchRow">${choices.map((c,n)=>`<button data-${attr}="${n}" aria-pressed="${n===sel}">${c}</button>`).join('')}</div>`;
+const docLink=(file,txt)=>out(github+'/blob/'+revision+'/'+file,txt||file);
+const accordion=(data,open=0)=>data.map(([h,p,file],i)=>`<details ${open===i?'open':''}><summary>${h}${ico('ChevronDown',18)}</summary><div><p>${p}</p>${file?docLink(file):''}</div></details>`).join('');
+const flow=(data)=>`<div class="flow">${data.map(([icon,title,sub])=>`<div>${ico(icon,24)}<strong>${title}</strong><small>${sub}</small></div>`).join('<i></i>')}</div>`;
+function arch(){
+ return `<p>Imagine asking RAPTOR to review a project. The parent process chooses the inputs and tools. A disposable machine reads a copy, uses the model route and returns a bounded result. The host keeps control of the original files.</p>
+ ${flow([['Laptop','RAPTOR host','Policy and inputs'],['Cable','Serial link','Framed messages'],['Box','Linux guest','One agent job']])}
+ <h3>What changed from a host sandbox?</h3>
+ <p>A host sandbox such as macOS Seatbelt restricts a process that still shares the host kernel. This path boots a separate Linux kernel with QEMU for each tool-enabled delegation. An unavailable VM blocks that delegation even when a host sandbox is available.</p>
+ <h3>Three ways into the same launcher</h3>
+ <p>Each caller passes a tool list, a deadline, selected roots and a final check to <code>run_cc_agent()</code>. That function verifies the guest CLI and strict MCP configuration, prepares credentials and calls <code>run_agent_vm()</code>.</p>
+ ${accordion([
+ ['Skill dispatch','A RAPTOR skill receives its approved context and a guest copy of the run directory. It can offer new reports. The parent owns the lifecycle, credential records and proxy evidence.','core/orchestration/skill_dispatch.py'],
+ ['Per-finding review','The reviewer uses the supplied finding and read-only project context to return a structured answer. The parent consumes the captured result. No report directory is granted.','packages/llm_analysis/cc_dispatch.py'],
+ ['Build flag advice','When enabled, the adviser can read, search and match files to suggest build options. Its allowed tool list is Read, Grep and Glob. The launcher grants no report directory.','core/build/build_detector.py']
+ ])}
+ <h3>Where the guarantee ends</h3>
+ <p>The rule covers tool-enabled Claude Code jobs that RAPTOR launches. Other sandboxed subprocesses, tool-free model calls and agents launched independently by an interactive CLI keep their own policies.</p>
+ ${guideNote('The operator must trust the host, QEMU and the guest image. Isolation cannot prevent prompt injection, disclosure to an approved model endpoint or misleading results. Treat returned content as untrusted.')}`
+}
+const messages=[
+ ['V','Version','Guest → Host',0,17,'The guest announces raptor-agent-vm/2. The launcher compares the exact version before sending job data. A probe uses its own version ending in /probe.'],
+ ['J','Job','Host → Guest',0,432,'The request is JSON containing CLI arguments, selected environment variables, roots, prompts, output permission and a deadline budget. The shared cap is 8 MiB.'],
+ ['F','File','Host → Guest',0,24,'For a snapshot file, the payload begins with an 8-byte signed nanosecond modification time followed by the absolute path. Copying preserves the source age. An empty F marks the end of all files.'],
+ ['B','Bytes','Host → Guest',0,2048,'The file contents follow its header. A single source file may be at most 32 MiB. The guest recreates eligible paths inside its private RAM filesystem.'],
+ ['A','Ready','Guest → Host',0,0,'The guest confirms it has staged the input and prepared its private listener. The agent is still waiting. The host checks the original target again.'],
+ ['G','Go','Host → Guest',0,0,'This frame authorizes one execution. From here a lost connection can represent a billable job. The host avoids retrying it as a simple setup failure.'],
+ ['D','Data','Either direction',1,1024,'O opens a numbered stream to the one configured route. D carries a chunk of up to 64 KiB and C closes the stream. A channel number never selects an arbitrary destination.'],
+ ['1','Text','Guest → Host',0,512,'The tags 1 and 2 identify stdout and stderr on channel zero. The host caps each separately at 16 MiB. A successful skill can also return reports using F names and B chunks.'],
+ ['R','Result','Guest → Host',0,4,'The payload is a signed, big-endian 32-bit exit status. The host waits for teardown before creating approved report files from a successful run.']
+];
+function wireGuide(n){
+ const [tag,name,dir,channel,bytes,p]=messages[n];
+ return `<p>Virtio serial is the guest’s link to RAPTOR. Every message starts with the same nine bytes. Choose a message to decode an example frame.</p>
+ <div class="frameBox">
+ <div class="messageKeys">${messages.map(([t,title],i)=>`<button data-frame="${i}" aria-pressed="${i===n}"><b>${t}</b>${title}</button>`).join('')}</div>
+ <div class="frameBody enter">
+ <div class="sectiontop"><h3>${name}</h3><span class="kicker">${dir}</span></div>
+ <div class="bytes">${[['Tag',tag.charCodeAt(0),1],['Channel',channel,4],['Length',bytes,4]].map(([label,num,len])=>`<div><span>${label}</span><div>${num.toString(16).padStart(len*2,'0').toUpperCase().match(/../g).map(b=>`<b>${b}</b>`).join('')}</div></div>`).join('')}</div>
+ <code>Header 9 B &nbsp; + &nbsp; payload ${bytes.toLocaleString('en-US')} B</code><p>${p}</p></div></div>
+ <h3>How to read these bytes</h3>
+ <p>The first byte is an ASCII tag. Two unsigned 32-bit numbers follow in network byte order, first the channel and then the payload size. The example lengths for variable-size messages are illustrative.</p>
+ ${accordion([['Why the handshake matters','Version matching detects an incompatible guest. It cannot prove who built the image. The host separately validates ownership, permissions and paths, and the operator supplies a trusted image.','core/config/agent_vm.py'],['How reports travel back','Report F messages contain a relative path. B messages carry data, and an empty B closes a report. The host independently enforces file type, path and byte limits.','core/sandbox/agent_vm/transfer.py']],-1)}`
+}
+function credentials(n){
+ return `<p>There is no guest network card. A model request starts on the VM’s loopback listener at <code>127.0.0.1:61781</code> and crosses the serial link. The host controls the next hop.</p>
+ ${toggleRow(['Dispatcher proxy','Environment'],n,'mode')}
+ <div class="enter">
+ ${flow([['Bot','Guest CLI',n?'Provider credential':'Temporary token'],['Cable','Host relay','One destination'],[n?'ShieldCheck':'Server',n?'HTTPS proxy':'Dispatcher',n?'Allowed hosts · 443':'llm-child.sock']])}
+ <h3>${n?'Explicit credential forwarding':'A token scoped to the child'}</h3>
+ <p>${n?'Without a dispatcher this is the default. RAPTOR forwards a narrow list of provider settings and authorization variables. The host proxy enforces approved provider names on port 443, including in audit mode.':'When RAPTOR_LLM_SOCKET points to the dispatcher, proxy mode is the default. RAPTOR asks for a short-lived token with a spend budget. Only the separate child socket is reachable through the relay.'}</p>
+ ${chips(n?[['Mode','RAPTOR_CC_CREDENTIAL_MODE=env'],['Visible in guest','Selected provider credentials'],['Host control','Provider allowlist on port 443'],['Operator action','Use a limited credential']]:[['Mode','RAPTOR_CC_CREDENTIAL_MODE=proxy'],['Visible in guest','Budgeted child token'],['Kept on host','Provider key and management socket'],['End of job','Check spend and request revocation']])}
+ ${guideNote(n?'Every guest process able to inspect the delegated environment could read a forwarded credential. Local login files and keychain access are unavailable.':'A missing child socket or a failed token request stops proxy setup. The launcher attempts revocation even if the spend lookup fails.')}
+ </div><h3>What data can still leave?</h3><p>Either mode can transmit prompts and source data to an approved provider. Keep sensitive content outside the submitted inputs, including source files and custom instructions.</p>
+ <a href="#lab/1" class="textlink">Simulate a route decision ${ico('ArrowRight',16)}</a>`
+}
+function setup(n){
+ return `<p>Use a trusted checkout and host. Docker Buildx assembles the guest image from selected committed files and Linux packages. QEMU runs the VM. Docker can be stopped after the build.</p>
+ ${toggleRow(['Linux · KVM','macOS · HVF'],n,'os')}
+ <div class="enter"><h3>01 &nbsp; Prepare the host</h3><p>${n?'Install a current QEMU build signed for Apple’s Hypervisor Framework. Homebrew supplies the qemu package. On Apple Silicon, use the arm64 Linux guest and an arm64 Linux executable.':'Install the system QEMU package for your CPU. On Debian use qemu-system-x86 for x86-64 or qemu-system-arm for arm64. Check that the operator can read and write /dev/kvm.'} Host and guest architectures must match. A local Buildx builder must support Linux containers.</p>
+ ${command(n?'uname -m\ncommand -v qemu-system-$(uname -m | sed s/arm64/aarch64/)':'uname -m\ntest -r /dev/kvm && test -w /dev/kvm && echo "KVM accessible"')}</div>
+ <h3>02 &nbsp; Boot an offline probe</h3>
+ <p>Run these commands from the project root. Use a fresh image directory. This probe uses a synthetic CLI with its own handshake. It exercises a local echo service, blocked proxy traffic, file isolation and timeout cleanup without making a model call.</p>
+ ${command('vm/agent/build --probe "$HOME/.config/raptor/agent-vm-probe"\nAGENT_VM_TEST_IMAGE="$HOME/.config/raptor/agent-vm-probe" \\\n  uv run pytest -m integration core/sandbox/tests/test_agent_vm_native.py')}
+ <p>Confirm that the integration cases actually run. A skipped check does not verify the guest. For a software-only test, prefix the test invocation with <code>AGENT_VM_TEST_ACCEL=tcg</code>. Production accepts hardware acceleration only.</p>
+ <h3>03 &nbsp; Build the production image</h3>
+ <p>Replace the placeholder with an absolute path to a verified standalone Linux Claude Code binary. Keep the binary, image and build cache private. Choose an unused directory outside every target and run tree.</p>
+ ${command('vm/agent/build /absolute/path/to/linux-claude "$HOME/.config/raptor/agent-vm"')}
+ <p>Check for <code>vmlinuz</code> and <code>initramfs.cpio.gz</code>. The launcher validates file types, links, permissions and ownership. Set <code>RAPTOR_CC_VM_DIR</code> to an absolute path if you choose a different directory. Rebuild after changing the guest protocol, helpers, dependencies or CLI.</p>
+ <h3>04 &nbsp; Verify the host checks</h3>
+ ${command('uv run pytest core/sandbox/tests/test_agent_vm*.py')}
+ <p>Run the fast admission, protocol and report tests. Read the credential guide before enabling a provider. A successful probe verifies the synthetic path. A real CLI and model route need a separate acceptance check.</p>
+ ${guideNote('These commands are reference material. Copying them does not execute them. The image builder downloads dependencies and reads the supplied binary. Use a trusted local builder.')}`
+}
+function limits(){
+ return `<p>Each simultaneous job gets a separate guest. Move the slider to estimate the total configured guest memory for an example workload.</p>
+ <div class="memory"><div class="sectiontop"><label for="jobs">Concurrent jobs</label><strong id="jobsCount">3</strong></div>
+ <input id="jobs" type="range" min="1" max="8" value="3" step="1">
+ <div id="miniVMs"></div><p id="estimate" aria-live="polite"></p><small>Illustrative workload. Allow extra capacity for QEMU and the host.</small></div>
+ <h3>Input and execution</h3>
+ ${chips([['Snapshot','512 MiB total · 32 MiB per file'],['Tree','150,000 entries · depth 64'],['Job metadata and prompts','8 MiB combined'],['Guest resources','2 vCPUs · 3 GiB RAM'],['Relay','32 open streams · 64 KiB data chunks'],['Timeout','Boot + transfer + execution']])}
+ <h3>Output and publication</h3>
+ ${chips([['Captured text','16 MiB stdout · 16 MiB stderr'],['Skill reports','4,096 files · 64 MiB total'],['Single report','32 MiB'],['Allowed suffixes','.json  .jsonl  .md  .txt  .csv'],['Host file mode','0600 · new directories 0700']])}
+ <p>The host rejects hidden paths, reserved evidence names and overwrites. It creates new reports only for a successful skill after teardown. Reviewed content remains untrusted even when its filename passes every check.</p><a class="textlink" href="#lab/2">Try the report filter ${ico('ArrowRight',16)}</a>`
+}
+function drawGuide(id){
+ const i=guideSections[+id]?+id:0,g=guideSections[i];
+ $('#other').innerHTML=lead('Technical reference','Field guides<span>.</span>','Start with the architecture, inspect a message byte by byte, or follow the operator setup steps.')+tabs(guideSections,i,'guides')+
+ `<section class="guide enter"><aside><div class="guideNo">${ico(g.icon,27)} GUIDE ${pad(i+1)}</div><h2>${g.title}</h2>
+ <div class="readSource">${docLink(g.source,'View source')}</div><div class="related"><h4>Keep exploring</h4><a href="#walkthrough">Walk through a job ${ico('ChevronRight',15)}</a><a href="#lab">Run a simulation ${ico('ChevronRight',15)}</a><a href="#status">Check progress ${ico('ChevronRight',15)}</a></div></aside>
+ <article id="guideBody"></article></section>
+ <div class="endLink"><a href="#guides/${(i+1)%guideSections.length}" class="textlink">Next guide · ${guideSections[(i+1)%guideSections.length].name} ${ico('ArrowRight',16)}</a></div>`;
+ function content(n){
+ $('#guideBody').innerHTML=[arch,wireGuide,credentials,setup,limits][i](n);
+ if(i===4){
+ const slider=$('#jobs');slider.oninput=()=>{let count=+slider.value;
+ $('#jobsCount').textContent=count;$('#miniVMs').innerHTML=Array.from({length:8},(_,n)=>`<b class="${count>n?'on':''}">${ico('Box',22)}</b>`).join('');
+ $('#estimate').textContent=count*3+' GiB of guest memory · '+count*2+' virtual CPUs'};slider.oninput()
+ }
+ }
+ content(0);
+ $('#guideBody').onclick=e=>{let b=e.target.closest('[data-os],[data-frame],[data-mode]');if(!b)return;
+ let key=Object.keys(b.dataset)[0],value=+b.dataset[key];content(value);
+ $('[data-'+key+'="'+value+'"]').focus({preventScroll:true})}
+}
