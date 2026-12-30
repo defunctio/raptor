@@ -29,19 +29,37 @@ cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/context"
-git archive --format=tar --output="$tmp/src.tar" HEAD -- \
+revision=$(git rev-parse --verify HEAD)
+git archive --format=tar --output="$tmp/src.tar" "$revision" -- \
     vm/agent core packages libexec .claude/skills pyproject.toml uv.lock \
     ':(exclude)**/tests/**' ':(exclude)**/fixtures/**' ':(exclude)packages/sca/data/**'
 tar -xf "$tmp/src.tar" -C "$tmp/context"
 if [ "$1" = --probe ]; then
     cp "$tmp/context/vm/agent/probe" "$tmp/context/claude"
+    wire=PROBE_VERSION
 else
     cp -L "$1" "$tmp/context/claude"
+    wire=VERSION
 fi
+# Generate the declaration from the same committed protocol used by the
+# image, even if a second checkout changes HEAD during a long build.
+python3 -I -S -B - "$tmp/context" "$revision" "$platform" "$wire" > "$tmp/agent-vm.json" <<'PY'
+import json
+import runpy
+import sys
+
+_, context, revision, platform, wire = sys.argv
+protocol = runpy.run_path(context + "/core/sandbox/agent_vm/protocol.py")
+print(json.dumps({
+    "schema": 1, "architecture": {"linux/amd64": "x86_64", "linux/arm64": "aarch64"}[platform],
+    "protocol": protocol[wire].decode("ascii"), "revision": revision,
+}, sort_keys=True))
+PY
 docker buildx build --platform "$platform" -f "$tmp/context/vm/agent/Dockerfile" \
     --output "type=local,dest=$tmp/image" "$tmp/context"
 mkdir -p "$(dirname "$2")"
 mkdir "$2"
+install -m 600 "$tmp/agent-vm.json" "$2/agent-vm.json"
 for file in vmlinuz initramfs.cpio.gz; do
     install -m 600 "$tmp/image/$file" "$2/$file"
 done

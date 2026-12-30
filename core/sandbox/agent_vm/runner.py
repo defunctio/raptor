@@ -94,20 +94,25 @@ def _boot(vm: AgentVM) -> Iterator[socket.socket]:
                 raise
 
 
+def check_child_socket(dispatcher: Path) -> None:
+    """Inspect the child route without connecting or requesting credentials."""
+    if (not dispatcher.is_absolute() or dispatcher.name != "llm-child.sock"
+            or dispatcher.is_symlink() or not dispatcher.is_socket()):
+        raise SandboxSetupError("Agent VM requires the dispatcher child socket")
+    directory_info = dispatcher.parent.stat()
+    socket_info = dispatcher.lstat()
+    if (directory_info.st_uid != os.geteuid() or directory_info.st_mode & 0o077
+            or socket_info.st_uid != os.geteuid() or socket_info.st_nlink != 1):
+        raise SandboxSetupError("Unsafe dispatcher socket or directory")
+
+
 @contextlib.contextmanager
 def _route(
     hosts: Sequence[str], dispatcher: Path | None, label: str, events: list[dict],
 ) -> Iterator[str]:
     """Provide the relay a single fixed destination, never a guest-selected one."""
     if dispatcher is not None:
-        if (not dispatcher.is_absolute() or dispatcher.name != "llm-child.sock"
-                or dispatcher.is_symlink() or not dispatcher.is_socket()):
-            raise SandboxSetupError("Agent VM requires the dispatcher child socket")
-        directory_info = dispatcher.parent.stat()
-        socket_info = dispatcher.lstat()
-        if (directory_info.st_uid != os.geteuid() or directory_info.st_mode & 0o077
-                or socket_info.st_uid != os.geteuid() or socket_info.st_nlink != 1):
-            raise SandboxSetupError("Unsafe dispatcher socket or directory")
+        check_child_socket(dispatcher)
         yield str(dispatcher)
         return
 
@@ -139,6 +144,14 @@ def _expect(sock: socket.socket, deadline: float, data: bytes) -> None:
         if not packet or not data.startswith(packet):
             raise wire.ProtocolError("missing or incompatible agent VM handshake")
         data = data[len(packet):]
+
+
+@_guard_key_launch
+def check_guest_boot() -> None:
+    """Accept the production greeting and tear down before sending a single frame."""
+    vm = _runtime()
+    with _boot(vm) as sock:
+        _expect(sock, time.monotonic() + _BOOT_TIMEOUT_S, wire.frame(b"V", wire.VERSION))
 
 
 def run_agent_vm(

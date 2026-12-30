@@ -83,6 +83,8 @@ def _trusted(commit: str) -> bool:
 
 
 def _hypervisor(arch: str, requested: str, override: Path | None) -> Path | None:
+    from core.config.agent_vm import AgentVM
+
     if requested == "tcg":
         qemu = override or shutil.which(f"qemu-system-{arch}")
         if not qemu:
@@ -90,20 +92,10 @@ def _hypervisor(arch: str, requested: str, override: Path | None) -> Path | None
         tool = Path(qemu).resolve(strict=True)
     else:
         # Reuse the production binary search, trust and KVM access checks.
-        from core.config.agent_vm import AgentVM
-
         tool, _, native = AgentVM.host_hypervisor()
         if requested != native or override is not None:
             return None
-        if native == "hvf" and subprocess.check_output(
-            ["/usr/sbin/sysctl", "-n", "kern.hv_support"], stderr=subprocess.DEVNULL, timeout=10,
-        ).strip() != b"1":
-            return None
-    accelerators = subprocess.check_output(
-        [str(tool), "-no-user-config", "-accel", "help"],
-        stderr=subprocess.DEVNULL, timeout=10, text=True,
-    )
-    return tool if requested in accelerators.split() else None
+    return tool if AgentVM.advertises_accelerator(tool, requested) else None
 
 
 def _exercise(work: Path, qemu: Path, requested: str, arch: str) -> dict:

@@ -107,25 +107,31 @@ def _guest_models(
     return replace(config, model=primary or None, fallback_model=fallback or None), env, models
 
 
+def _cc_child_socket() -> Path:
+    """Resolve the dispatcher child plane without contacting it or minting a token."""
+    socket_path = os.environ.get("RAPTOR_LLM_SOCKET")
+    if not socket_path:
+        raise _CredentialConfigurationError("proxy mode requires the RAPTOR_LLM_SOCKET dispatcher route")
+    # Never expose the worker socket, which also handles token management.
+    child = Path(socket_path).with_name("llm-child.sock")
+    if (not child.is_absolute() or Path(socket_path).name != "llm.sock"
+            or child.is_symlink() or not child.is_socket()):
+        raise _CredentialConfigurationError("missing dispatcher child-plane socket (llm-child.sock)")
+    return child
+
+
 def _setup_cc_proxy_credentials(
     budget_usd: str, timeout_s: int, caller_label: str, *, models: list[str] | None = None,
 ) -> _CCProxyCredentials:
     from core.llm.dispatcher.client import mint_child_token
 
-    socket_path = os.environ.get("RAPTOR_LLM_SOCKET")
-    if not socket_path:
-        raise _CredentialConfigurationError("proxy mode requires the RAPTOR_LLM_SOCKET dispatcher route")
     try:
         budget = float(budget_usd)
     except (TypeError, ValueError):
         raise _CredentialConfigurationError("invalid pass budget") from None
     if not math.isfinite(budget) or budget <= 0:
         raise _CredentialConfigurationError("invalid pass budget")
-    # Never expose the worker socket, which also handles token management.
-    child = Path(socket_path).with_name("llm-child.sock")
-    if (not child.is_absolute() or Path(socket_path).name != "llm.sock"
-            or child.is_symlink() or not child.is_socket()):
-        raise _CredentialConfigurationError("missing dispatcher child-plane socket (llm-child.sock)")
+    child = _cc_child_socket()
     minted = mint_child_token(
         budget_usd=budget, models=models, ttl_s=timeout_s + 600, label=caller_label,
     )

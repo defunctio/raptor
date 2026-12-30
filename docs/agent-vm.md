@@ -61,6 +61,49 @@ group and other writes. A root-owned sticky parent such as `/tmp` is allowed.
 Never use images, kernels or hypervisors supplied by a target. The VM protects
 the host from the agent. The image and hypervisor remain trusted components.
 
+## Check readiness
+
+From the trusted checkout, run the doctor in the same operator environment
+as the intended job. It accepts no target. The default check inspects the
+native platform, QEMU executable and advertised accelerators, KVM or HVF
+availability, image permissions, protocol declaration, administrative
+switches, configuration migration and credential route. It sends no
+provider requests, mints no credentials and starts no guest.
+
+```sh
+.venv/bin/python -I -B vm/agent/doctor.py
+.venv/bin/python -I -B vm/agent/doctor.py --json
+.venv/bin/python -I -B vm/agent/doctor.py --probe --json
+```
+
+Only `--probe` starts the configured production VM. It reads the version
+greeting and closes the channel before sending any bytes. The supervisor
+tears down that guest. This works without a provider account and never
+launches the guest CLI. On an unavailable native platform the probe is
+blocked. The separate [acceptance suite](#trusted-native-acceptance)
+exercises dispatch with a synthetic CLI and can run in emulation.
+
+New builds include `agent-vm.json`, a small declaration of the architecture,
+protocol and source revision. Keep it alongside the kernel and initramfs.
+A malformed or incompatible declaration prevents launch. Legacy images
+without it require a handshake to identify the protocol. This declaration
+does not authenticate the image. Every real job still checks its own
+greeting before transferring inputs.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Requested checks passed. `static_checks_passed` leaves boot untested. `boot_verified` confirms a matching greeting. |
+| 1 | The requested boot, handshake or cleanup failed. Check the accelerator and rebuild a compatible image. |
+| 2 | A prerequisite blocked launch. Follow the reported remediation steps. |
+| 3 | Some static evidence is unavailable, such as standalone credentials resolved only at runtime or a legacy image declaration. |
+
+The JSON output reports `boot` independently of credential readiness.
+The route check inspects private socket metadata or the presence of
+supported environment settings. It cannot verify a listening service,
+provider permissions, credential validity, model availability or credit.
+No configuration values, private paths, secrets or guest messages are
+included in diagnostics.
+
 ## Credentials and egress
 
 The guest has only loopback. It cannot mount the host, use host DNS, open a
