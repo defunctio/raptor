@@ -2482,7 +2482,8 @@ def _run_concurrent_stages(
     independent — no stage may read another stage's output; the tail
     block in ``orchestrate`` carries the per-stage proof.
 
-    Every stage runs to completion even when a sibling raises:
+    A caller interrupt or run-level budget stop cancels all stage batches.
+    Every stage runs to completion when a sibling raises an ordinary error:
     ``dispatch_task`` already degrades per-item failures to error
     rows, so a raising stage is a wiring bug, and tearing down
     siblings mid-LLM-call would lose paid-for results. After the join
@@ -2520,9 +2521,9 @@ def _run_concurrent_stages(
                 for batch, (_, fn) in zip(batches, stages)
             ]
             wait(futures)
-        except BaseException as exc:
+        except BaseException as interruption:
             for batch in batches:
-                batch.cancel(exc)
+                batch.cancel(interruption)
             raise
 
     # A sibling woken by cancellation may be earlier in submission order.
