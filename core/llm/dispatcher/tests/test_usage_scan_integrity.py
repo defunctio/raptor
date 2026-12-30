@@ -64,6 +64,37 @@ def _json_body(
 class TestScannerClassification:
     """SSE-vs-JSON must come from Content-Type, not body content."""
 
+    @pytest.mark.parametrize("final,stop,complete", [
+        (0, True, True), (99, True, True), (99, False, False), (None, True, False),
+        (True, True, False), (-1, True, False),
+    ])
+    def test_stream_completeness_across_adjacent_scan_windows(self, final, stop, complete):
+        scanner = _UsageScanner()
+        scanner.set_content_type("text/event-stream")
+        start = b'data: {"type":"message_start","message":{"usage":{"input_tokens":10}}}\n\n'
+        scanner._HEAD_CAP = len(start) + 13
+        scanner.feed(start)
+        scanner.feed(b"data: " + json.dumps({
+            "type": "message_delta", "usage": {"output_tokens": final},
+        }).encode() + b"\n\n")
+        if stop:
+            scanner.feed(b'data: {"type":"message_stop"}\n\n')
+        usage = scanner.extract()
+        assert usage["input_tokens"] == 10
+        assert usage["usage_complete"] is complete
+
+    def test_aborted_request_keeps_a_known_charge_as_a_floor(self, fake_creds, tmp_path):
+        d = LLMDispatcher(run_id="partial", creds=fake_creds, audit_path=tmp_path / "audit.jsonl")
+        try:
+            token, info = d.allocate_child("test", budget_usd=1.0)
+            scanner = _UsageScanner()
+            scanner.feed(_json_body("example"))
+            d._book_child_usage(d._tokens[token], scanner, aborted=True)
+            snapshot = d.child_spend(info["token_id"])
+            assert snapshot["spent_usd"] > 0 and snapshot["unscanned_requests"] == 1
+        finally:
+            d.shutdown()
+
     def test_json_with_data_substring_books_usage_via_header(self):
         # Model output containing 'data:' — the prompt-injection shape
         # that flipped the pre-fix substring classifier into the SSE
