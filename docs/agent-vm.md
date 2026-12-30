@@ -1,5 +1,9 @@
 # Disposable VMs for delegated agents
 
+The [offline walkthrough](agent-vm-guide/README.md) illustrates a job from
+launch through teardown. Its examples use synthetic data. For a running
+installation, use the readiness checks below.
+
 Each tool-enabled Claude Code job launched by RAPTOR gets a fresh Linux kernel,
 a private home and a RAM filesystem. The host starts QEMU once, exchanges a
 versioned handshake, copies the approved inputs and authorises a single job.
