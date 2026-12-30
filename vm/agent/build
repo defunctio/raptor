@@ -3,8 +3,16 @@
 # the operator's home directory, or the directory containing their CLI.
 set -eu
 umask 077
+toolkit=
+if [ "$#" = 4 ] && [ "$1" = --toolkit ]; then
+    case "$2" in
+        /*) toolkit=$2 ;;
+        *) echo "Use an absolute toolkit directory" >&2; exit 2 ;;
+    esac
+    shift 2
+fi
 if [ "$#" -ne 2 ]; then
-    echo "usage: vm/agent/build /absolute/path/to/linux-claude|--probe /new/image/directory" >&2
+    echo "usage: vm/agent/build [--toolkit /recipe] /path/to/linux-claude|--probe /new/image/directory" >&2
     exit 2
 fi
 case "$1" in
@@ -34,6 +42,8 @@ git archive --format=tar --output="$tmp/src.tar" "$revision" -- \
     vm/agent core packages libexec .claude/skills pyproject.toml uv.lock \
     ':(exclude)**/tests/**' ':(exclude)**/fixtures/**' ':(exclude)packages/sca/data/**'
 tar -xf "$tmp/src.tar" -C "$tmp/context"
+python3 -I -S -B "$tmp/context/vm/agent/toolkit.py" stage \
+    "${toolkit:-$tmp/context/vm/agent/toolkit}" "$tmp/context/toolkit" "$platform"
 if [ "$1" = --probe ]; then
     cp "$tmp/context/vm/agent/probe" "$tmp/context/claude"
     wire=PROBE_VERSION
@@ -60,7 +70,7 @@ docker buildx build --platform "$platform" -f "$tmp/context/vm/agent/Dockerfile"
 mkdir -p "$(dirname "$2")"
 mkdir "$2"
 install -m 600 "$tmp/agent-vm.json" "$2/agent-vm.json"
-for file in vmlinuz initramfs.cpio.gz; do
+for file in vmlinuz initramfs.cpio.gz toolkit-inventory.json; do
     install -m 600 "$tmp/image/$file" "$2/$file"
 done
 if [ "$1" = --probe ]; then

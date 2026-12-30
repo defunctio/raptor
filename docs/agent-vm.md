@@ -50,6 +50,11 @@ relax the VM requirement.
 vm/agent/build /absolute/path/to/linux-claude "$HOME/.config/raptor/agent-vm"
 ```
 
+The default [toolkit recipe](../vm/agent/toolkit/manifest.json) pins Python
+and ripgrep. See [shared guest tools](agent-vm-toolkit.md) to add approved
+packages, helpers or companion skills. Every build writes a private
+`toolkit-inventory.json` beside the image. Each job boots a new copy.
+
 **Rebuild existing guest images for protocol v4.** The launcher rejects older
 guests before sending job data, including credentials. Build into a fresh
 directory and set `RAPTOR_CC_VM_DIR` to its

@@ -36,6 +36,9 @@ if not header.startswith(b"\x7fELF\x02\x01") or int.from_bytes(header[18:20], "l
 PYTHON
 fi
 CHECK
+COPY vm/agent/toolkit.py /tmp/toolkit.py
+COPY toolkit/ /opt/raptor/toolkit/
+RUN python3 -I -S -B -c 'import runpy; runpy.run_path("/tmp/toolkit.py")["install"]()'
 # Copy an explicit runtime tree. Never include Docker's injected network
 # configuration, mounts, package caches, build tools in /tmp or user homes.
 RUN cd /guest && mkdir -p etc/ssl/certs home dev proc sys run tmp agent_vm && \
