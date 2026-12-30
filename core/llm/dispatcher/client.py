@@ -797,8 +797,8 @@ def child_token_spend(
 ) -> dict:
     """Read a snapshot, optionally waiting for revoked tokens to drain.
 
-    The dispatcher bounds the wait. Check requests_in_flight before
-    treating the result as final.
+    The dispatcher bounds the wait. Check requests_in_flight,
+    unpriced_requests and unscanned_requests before treating spend as final.
     """
     return _child_admin_request(
         "spend", {"token_id": token_id, "wait_for_settlement": wait_for_settlement},
