@@ -7,6 +7,8 @@ An isolated host supervisor owns QEMU and waits for it to exit. Closing
 the worker's lifetime pipe stops QEMU on completion, interruption, failure
 or timeout. The supervisor runs outside the worker's process group and
 also checks its parent, so killing the worker or its group stops the VM.
+Interrupting a review batch cancels queued reviews, closes that batch's
+active VM channels and collects usage from started jobs before returning.
 A missing image, unavailable accelerator or bad handshake prevents execution.
 There is no host-agent fallback.
 
@@ -67,12 +69,14 @@ host-selected Unix socket. The VM's loopback listener is private to that job.
   `RAPTOR_CC_CREDENTIAL_MODE=proxy`. The child receives a short-lived,
   budgeted token and can reach only the dispatcher child socket. Provider
   credentials and the token-management socket stay on the host. RAPTOR
-  reads spend and requests revocation when the job ends. Reviewers charge
-  the larger of the dispatcher booking and the CLI's reported cost, including
-  on failures and timeouts. A forcibly killed worker cannot perform that
-  settlement. Its VM is still stopped and the token expires automatically.
-  An unavailable
-  child route or failed mint blocks that job. Proxy mode supports the
+  revokes the token before reading spend. The dispatcher waits up to five
+  seconds for previously admitted requests to finish booking usage. Reviewers
+  charge the larger of the dispatcher booking and the CLI's reported cost,
+  including on failures and timeouts. A `pending` or `unavailable` settlement
+  in the skill ledger or reviewer result means the total is a lower bound.
+  A forcibly killed worker cannot perform settlement. Its VM is still stopped
+  and the token expires automatically. An unavailable child route or failed
+  mint blocks that job. Proxy mode supports the
   Anthropic API and Bedrock routes.
 - Without a dispatcher the default is `env`. A small explicit allowlist
   passes provider settings and authorisation to the guest. Use a dedicated,
@@ -85,6 +89,13 @@ host-selected Unix socket. The VM's loopback listener is private to that job.
   `~/.config/raptor/cc-dispatch-proxy-hosts.json`. Guest dispatch skips
   host CLI calibration. Providers that require local profiles, keychain
   access or other host files need a compatible credential route.
+
+The guest uses the per-call model, `RAPTOR_CC_MODEL`, or `ANTHROPIC_MODEL`,
+in that order. Without a primary pin it uses the guest CLI default. Set an
+explicit primary model to restrict the child token to the selected models.
+A fallback or utility model alone leaves the primary unknown and the token
+without a model allowlist. The provider, endpoint, time and budget limits
+still apply. Proxy-mode Bedrock pins use the Mantle model spelling.
 
 Both modes can send prompt and source data to the approved provider.
 VM isolation cannot prevent prompt injection, disclosure to that provider
@@ -118,7 +129,8 @@ all returned text and reports as untrusted.
   with the original document or index timestamp. Both the combined source
   and the staged document must fit the 32 MiB file limit. The project slot
   stays on the host, even when initially empty. Rebuilding it in the guest
-  cannot change the host inventory.
+  cannot change the host inventory. Validation handoffs name the staged
+  file under the prior run directory. Host inventory locks stay behind.
 - Snapshot limits are 512 MiB total, 32 MiB per file, 150,000 entries and
   64 directory levels. Job metadata and prompts share an 8 MiB limit.
   Stdout and stderr each have a 16 MiB cap. At most 32 proxy streams can
@@ -140,7 +152,8 @@ all returned text and reports as untrusted.
 ## Offline acceptance check
 
 Build the separate probe image to exercise a real boot, read restrictions,
-a local echo service, a denied proxy request and timeout cleanup. This
+the inventory reader, a local echo service, a denied proxy request,
+batch interruption and timeout cleanup. This
 uses a synthetic executable with a distinct handshake. It makes no model
 requests. Production refuses a probe image.
 

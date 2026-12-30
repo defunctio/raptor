@@ -360,7 +360,7 @@ selection.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `RAPTOR_CC_MODEL` | unset | Pin the model for the claudecode transport (passed verbatim to `claude -p --model`). Unset: cached probe identity, then the session default. |
+| `RAPTOR_CC_MODEL` | unset | Pin the Claude Code model with `--model`. [Delegated VMs](agent-vm.md) use `ANTHROPIC_MODEL` or their CLI default if unpinned. Host calls can use the cached probe identity. Bedrock proxy pins use Mantle IDs. |
 | `RAPTOR_CC_PIN_MODEL` | `1` | Exactly `0` disables probe-based model pinning (children then inherit the CLI session default). Other spellings still pin. |
 | `RAPTOR_CC_FALLBACK_MODEL` | unset | Emitted as `claude -p --fallback-model` — CLI-native retry when the primary model is overloaded. |
 | `RAPTOR_CC_EFFORT` | unset | Emitted as `claude -p --effort`; valid `low\|medium\|high\|xhigh\|max`. Invalid values warn and are ignored (CLI default applies). |
