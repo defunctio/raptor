@@ -271,6 +271,21 @@ def test_do_not_prepare_ambiguous_or_incomplete_manifest(release, kind):
         trust.manifest(release.image, "q35", {})
 
 
+@pytest.mark.parametrize("stage", ["hypervisor", "files", "manifest"])
+def test_image_io_timeout_is_a_setup_failure_not_an_expired_job(release, monkeypatch, stage):
+    def unavailable(*args, **kwargs):
+        raise TimeoutError("private-fixture")
+
+    if stage == "manifest":
+        monkeypatch.setattr(trust, "_read", unavailable)
+    else:
+        monkeypatch.setattr(VM, "host_hypervisor" if stage == "hypervisor" else "image_files", unavailable)
+    monkeypatch.setattr(runner, "_boot", lambda *args: pytest.fail("unavailable image booted"))
+    with pytest.raises(SandboxSetupError) as failure:
+        _launch(release.root)
+    assert "private-fixture" not in str(failure.value)
+
+
 @pytest.mark.parametrize("stage", ["verifier", "hash", "discovery"])
 def test_job_deadline_includes_signed_image_admission(release, monkeypatch, stage):
     now = [20.0]
