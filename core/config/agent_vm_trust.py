@@ -10,6 +10,7 @@ import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from subprocess import TimeoutExpired
 
 POLICY = "RAPTOR_CC_VM_TRUSTED_SIGNERS"
 MANIFEST = "agent-vm.manifest.json"
@@ -43,7 +44,8 @@ class ImageSeal:
             _require(_identity(path.lstat()) == expected)
 
 
-def _read(path: Path, limit: int, seen: dict[Path, Fingerprint], *, digest: bool = False) -> bytes:
+def _read(path: Path, limit: int, seen: dict[Path, Fingerprint], *, digest: bool = False,
+          deadline: float | None = None) -> bytes:
     identity = _identity(path.lstat())
     _require(identity[2] <= limit)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -51,7 +53,17 @@ def _read(path: Path, limit: int, seen: dict[Path, Fingerprint], *, digest: bool
         _require(_identity(os.fstat(fd)) == identity)
         with os.fdopen(fd, "rb", closefd=False) as stream:
             if digest:
-                result = hashlib.file_digest(stream, "sha256").digest()
+                from core.sandbox.agent_vm.protocol import remaining
+
+                checksum = hashlib.sha256()
+                while True:
+                    if deadline is not None:
+                        remaining(deadline)
+                    chunk = stream.read(MIB)
+                    if not chunk:
+                        break
+                    checksum.update(chunk)
+                result = checksum.digest()
             else:
                 result = stream.read(limit + 1)
                 _require(len(result) == identity[2])
@@ -74,7 +86,8 @@ def _document(data: bytes) -> dict:
     return record
 
 
-def manifest(image: Path, machine: str, seen: dict[Path, Fingerprint]) -> bytes:
+def manifest(image: Path, machine: str, seen: dict[Path, Fingerprint], *,
+             deadline: float | None = None) -> bytes:
     """Reconstruct the only accepted signed statement from local production artifacts."""
     from core.sandbox.agent_vm.protocol import VERSION
 
@@ -104,8 +117,9 @@ def manifest(image: Path, machine: str, seen: dict[Path, Fingerprint]) -> bytes:
     data = {
         **build,
         "sha256": {
-            "vmlinuz": _read(image / "vmlinuz", 256 * MIB, seen, digest=True).hex(),
-            "initramfs.cpio.gz": _read(image / "initramfs.cpio.gz", 3072 * MIB, seen, digest=True).hex(),
+            "vmlinuz": _read(image / "vmlinuz", 256 * MIB, seen, digest=True, deadline=deadline).hex(),
+            "initramfs.cpio.gz": _read(image / "initramfs.cpio.gz", 3072 * MIB, seen,
+                                       digest=True, deadline=deadline).hex(),
             "agent-vm.json": hashlib.sha256(declaration).hexdigest(),
             "toolkit-inventory.json": hashlib.sha256(inventory).hexdigest(),
         },
@@ -116,9 +130,10 @@ def manifest(image: Path, machine: str, seen: dict[Path, Fingerprint]) -> bytes:
     return encoded
 
 
-def verify(image: Path, machine: str) -> ImageSeal | None:
+def verify(image: Path, machine: str, *, deadline: float | None = None) -> ImageSeal | None:
     """Unset policy admits legacy unsigned builds only. Never ignore a partial configuration."""
     from core.config.agent_vm import _check_parents
+    from core.sandbox.agent_vm.protocol import remaining
 
     configured = os.environ.get(POLICY)
     try:
@@ -144,16 +159,24 @@ def verify(image: Path, machine: str) -> ImageSeal | None:
         signature = image / SIGNATURE
         _read(signature, 16 * 1024, seen)
         signed = _read(image / MANIFEST, 2 * MIB, seen)
+        budget = remaining(deadline) if deadline is not None else None
         subprocess.run(
             [VERIFIER, "-Y", "verify", "-f", str(signers), "-I", PRINCIPAL,
              "-n", NAMESPACE, "-s", str(signature)],
-            input=signed, check=True, timeout=10, cwd="/", close_fds=True,
+            input=signed, check=True, timeout=min(10, budget) if budget is not None else 10,
+            cwd="/", close_fds=True,
             env={"HOME": "/nonexistent", "PATH": "/usr/bin:/bin", "LANG": "C"},
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        _require(manifest(image, machine, seen) == signed)
+        _require(manifest(image, machine, seen, deadline=deadline) == signed)
         seal = ImageSeal(tuple(seen.items()))
         seal.check()
         return seal
+    except TimeoutExpired:
+        if budget is not None and budget <= 10:
+            raise TimeoutError from None
+        raise ValueError("agent VM signature or signed image verification failed") from None
+    except TimeoutError:
+        raise
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         raise ValueError("agent VM signature or signed image verification failed") from None
