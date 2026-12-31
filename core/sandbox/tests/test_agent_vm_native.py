@@ -55,7 +55,7 @@ def guest(monkeypatch, tmp_path, record_property):
         Path(qemu).resolve(strict=True), image / "vmlinuz", image / "initramfs.cpio.gz",
         "virt" if arch == "aarch64" else "q35", accel,
     )
-    monkeypatch.setattr(runner, "_runtime", lambda: vm)
+    monkeypatch.setattr(runner, "_runtime", lambda **kw: vm)
     # On a shared CPU a software-emulated kernel can take over a minute
     # to unpack its initramfs. Only the synthetic probe gets extra time.
     if accel == "tcg":

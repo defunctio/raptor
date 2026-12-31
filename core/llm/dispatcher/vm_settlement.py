@@ -120,16 +120,30 @@ def _read(path: Path) -> dict:
     with os.fdopen(fd, "rb") as stream:
         _check(os.path.samestat(info, os.fstat(fd)))
         doc = json.loads(stream.read(4097))
-    _check(isinstance(doc, dict) and doc.keys() == {
+    _check(isinstance(doc, dict) and type(doc.get("schema")) is int)
+    if doc["schema"] == 1:
+        # Older records had no separate report step. Preserve their recorded
+        # result, upgrading the format only on the next actual write.
+        _check("status" in doc and "dispatcher_status" not in doc and "report_pending" not in doc)
+        doc.update(schema=2, dispatcher_status=doc.pop("status"), report_pending=False)
+    _check(doc.keys() == {
         "schema", "token_id", "endpoint", "initial_usd", "initial_status",
-        "dispatcher_usd", "reported_usd", "status",
+        "dispatcher_usd", "reported_usd", "dispatcher_status", "report_pending",
     })
     _check(path.stem == _handle(doc["token_id"], doc["endpoint"])
-           and type(doc["schema"]) is int and doc["schema"] == 1
-           and doc["status"] in STATES and doc["initial_status"] in STATES
+           and doc["schema"] == 2 and type(doc["report_pending"]) is bool
+           and doc["dispatcher_status"] in STATES and doc["initial_status"] in STATES
            and all(_amount(doc[key]) for key in ("initial_usd", "dispatcher_usd", "reported_usd"))
            and doc["dispatcher_usd"] >= doc["initial_usd"])
     return doc
+
+
+def _status(data: dict) -> str:
+    # Only the caller parsing the CLI output can complete this step. Even
+    # a definitive dispatcher retry cannot vouch for a lost report.
+    if data["report_pending"] and data["dispatcher_status"] == "settled":
+        return "unavailable"
+    return data["dispatcher_status"]
 
 
 def _summary(handle: str, data: dict) -> dict:
@@ -137,12 +151,13 @@ def _summary(handle: str, data: dict) -> dict:
     # observation and the dispatcher describe the same provider requests.
     original = max(data["initial_usd"], data["reported_usd"])
     current = max(data["dispatcher_usd"], data["reported_usd"])
+    status = _status(data)
     return {
         "job": handle, "initial_status": data["initial_status"], "initial_usd": original,
         "initial_dispatcher_usd": data["initial_usd"], "dispatcher_usd": data["dispatcher_usd"],
         "reported_usd": data["reported_usd"],
-        "status": data["status"], "reconciled_usd": current,
-        "cost_is_lower_bound": data["status"] != "settled",
+        "status": status, "reconciled_usd": current, "report_pending": data["report_pending"],
+        "cost_is_lower_bound": status != "settled",
     }
 
 
@@ -157,37 +172,40 @@ class Booking:
     def finish(self, amount: float, status: str) -> None:
         _check(status in STATES and _amount(amount))
         data = _read(self.path)
-        data.update(initial_usd=amount, dispatcher_usd=amount, initial_status=status, status=status)
+        data.update(initial_usd=amount, dispatcher_usd=amount, initial_status=status, dispatcher_status=status)
         _write(self.path, data)
 
 
 @contextmanager
-def begin(token_id: str, child: Path) -> Iterator[Booking]:
+def begin(token_id: str, child: Path, *, expect_report: bool = False) -> Iterator[Booking]:
     """Commit the recovery reference before the VM can receive its child grant."""
     endpoint = _endpoint(child)
     handle = _handle(token_id, endpoint)
     with _locked(handle, wait=False, create=True) as path:
         _check(not os.path.lexists(path))
         _write(path, {
-            "schema": 1, "token_id": token_id, "endpoint": endpoint,
+            "schema": 2, "token_id": token_id, "endpoint": endpoint, "report_pending": expect_report,
             "initial_usd": 0.0, "dispatcher_usd": 0.0, "reported_usd": 0.0,
-            "initial_status": "unavailable", "status": "unavailable",
+            "initial_status": "unavailable", "dispatcher_status": "unavailable",
         })
         yield Booking(path)
 
 
-def reported(handle: str, amount: float) -> None:
-    """Retain a higher CLI floor even if a retry has already finished."""
+def reported(handle: str, amount: float) -> tuple[float, str]:
+    """Atomically retain the CLI floor and acknowledge report processing."""
     _check(_amount(amount))
     with _locked(handle) as path:
         data = _read(path)
-        if amount > data["reported_usd"]:
-            data["reported_usd"] = amount
+        if data["report_pending"] or amount > data["reported_usd"]:
+            data.update(reported_usd=max(amount, data["reported_usd"]), report_pending=False)
             _write(path, data)
+        return max(data["reported_usd"], data["dispatcher_usd"]), _status(data)
 
 
 def history() -> Iterator[dict]:
-    for path in sorted(_directory().glob("*.json")):
+    # glob suppresses some directory access errors, making a failed audit
+    # look like a successful listing with zero charges.
+    for path in sorted(path for path in _directory().iterdir() if path.name.endswith(".json")):
         yield _summary(path.stem, _read(path))
 
 
@@ -199,7 +217,7 @@ def recover(handle: str) -> dict:
     with _locked(handle, wait=False) as path:
         data = _read(path)
         before = _summary(handle, data)
-        if data["status"] != "settled":
+        if data["dispatcher_status"] != "settled":
             token_id = data["token_id"]
             try:
                 worker = Path(os.environ.get("RAPTOR_LLM_SOCKET", ""))
@@ -215,8 +233,8 @@ def recover(handle: str) -> dict:
                 raise
             except (OSError, ValueError, RuntimeError, AttributeError, SandboxSetupError):
                 booked, state = data["dispatcher_usd"], "unavailable"
-            if (booked, state) != (data["dispatcher_usd"], data["status"]):
-                data.update(dispatcher_usd=booked, status=state)
+            if (booked, state) != (data["dispatcher_usd"], data["dispatcher_status"]):
+                data.update(dispatcher_usd=booked, dispatcher_status=state)
                 _write(path, data)
         after = _summary(handle, data)
         return {**after, "increase_usd": after["reconciled_usd"] - before["reconciled_usd"]}

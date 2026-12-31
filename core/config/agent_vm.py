@@ -161,9 +161,9 @@ class AgentVM:
         return True
 
     @classmethod
-    def discover(cls) -> AgentVM:
+    def discover(cls, *, deadline: float | None = None) -> AgentVM:
         qemu, machine, accelerator = cls.host_hypervisor()
         kernel, initrd = cls.image_files()
         cls.image_protocol(kernel.parent, machine)
-        seal = agent_vm_trust.verify(kernel.parent, machine)
+        seal = agent_vm_trust.verify(kernel.parent, machine, deadline=deadline)
         return cls(qemu, kernel, initrd, machine, accelerator, seal)
