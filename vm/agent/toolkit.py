@@ -188,8 +188,11 @@ def install() -> None:
     _require(bool(libraries))
     python = {dist.metadata["Name"]: dist.version for dist in metadata.distributions(path=libraries)}
     _require(bool(python))
+    with Path("/guest/usr/local/bin/claude").open("rb") as executable:
+        cli_sha256 = hashlib.file_digest(executable, "sha256").hexdigest()
     inventory = _canonical({
         **recipe, "debian": packages, "python": python,
+        "cli_sha256": cli_sha256,
         "uv_lock_sha256": _digest((ROOT / "uv.lock").read_bytes()),
     })
     (directory / "inventory.json").write_bytes(inventory)

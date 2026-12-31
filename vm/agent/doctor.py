@@ -12,6 +12,7 @@ from pathlib import Path
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from core.config import agent_vm_trust
 from core.config.agent_vm import AgentVM
 from core.llm import cc_agent
 from core.llm.cc_adapter import cc_transport_disabled
@@ -87,7 +88,7 @@ def diagnose(*, probe: bool = False) -> dict:
             hints.append("Enable KVM and grant this user read/write access to /dev/kvm."
                          if accelerator == "kvm" else "Enable HVF and install an HVF-capable signed QEMU.")
 
-    checks["protocol"] = "skipped"
+    checks["protocol"] = checks["signature"] = "skipped"
     try:
         kernel, _ = AgentVM.image_files()
         checks["image"] = "passed"
@@ -105,6 +106,12 @@ def diagnose(*, probe: bool = False) -> dict:
             except ERRORS:
                 checks["protocol"] = "blocked"
                 hints.append("Rebuild the image with this host architecture and protocol.")
+            try:
+                seal = agent_vm_trust.verify(kernel.parent, machine)
+                checks["signature"] = "verified" if seal is not None else "not_required"
+            except ERRORS:
+                checks["signature"] = "blocked"
+                hints.append("Check the operator signer list, OpenSSH and signed VM release files.")
 
     try:
         transport = not (cc_transport_disabled() or os.environ.get("RAPTOR_NO_CLAUDE"))
@@ -129,8 +136,10 @@ def diagnose(*, probe: bool = False) -> dict:
     if probe:
         boot = "blocked"
         # Credential readiness is independent. A boot needs no network or account.
-        if all(checks[key] in ("passed", "declared", "unverified")
-               for key in ("platform", "qemu", "accelerator", "image", "protocol")):
+        if checks["signature"] in ("not_required", "verified") and all(
+            checks[key] in ("passed", "declared", "unverified")
+            for key in ("platform", "qemu", "accelerator", "image", "protocol")
+        ):
             try:
                 runner.check_guest_boot()
             except (*ERRORS, protocol.ProtocolError):

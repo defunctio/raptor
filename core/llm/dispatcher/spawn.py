@@ -44,7 +44,7 @@ def spawn_worker(
     """Spawn ``cmd`` with credential isolation wired up.
 
     ``env`` is the base environment for the child, passed through
-    verbatim — ``RaptorConfig.get_safe_env()`` for keyless workers,
+    with operator VM policy preserved — ``RaptorConfig.get_safe_env()`` for keyless workers,
     ``RaptorConfig.get_llm_env()`` where the caller wants provider
     keys available as an env-direct fallback (``raptor.py:_run_script``
     does this). The helper adds ``RAPTOR_LLM_SOCKET`` and
@@ -78,7 +78,11 @@ def spawn_worker(
     # outbound traffic (registry fetches, git) and any `claude` CLI
     # grandchild resolve the upstream proxy from the worker's env.
     if env is not None:
+        from core.config import RaptorConfig
         base_env = dict(env)
+        # A caller's reduced worker environment must not drop a required
+        # VM trust root or redirect it to a project-selected signer.
+        base_env.update(RaptorConfig.vm_policy_env())
     else:
         from core.config import RaptorConfig
         base_env = RaptorConfig.get_safe_env(preserve_proxy=True)

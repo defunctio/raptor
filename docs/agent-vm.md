@@ -59,6 +59,11 @@ and ripgrep. See [shared guest tools](agent-vm-toolkit.md) to add approved
 packages, helpers or companion skills. Every build writes a private
 `toolkit-inventory.json` beside the image. Each job boots a new copy.
 
+To require an operator-approved release, [sign the build and provision
+the signer list](agent-vm-trust.md). Set `RAPTOR_CC_VM_TRUSTED_SIGNERS`
+in the trusted launch environment. This makes verification mandatory
+for every delegated VM and for the optional boot check.
+
 **Rebuild existing guest images for protocol v4.** The launcher rejects older
 guests before sending job data, including credentials. Build into a fresh
 directory and set `RAPTOR_CC_VM_DIR` to its
@@ -75,7 +80,7 @@ the host from the agent. The image and hypervisor remain trusted components.
 From the trusted checkout, run the doctor in the same operator environment
 as the intended job. It accepts no target. The default check inspects the
 native platform, QEMU executable and advertised accelerators, KVM or HVF
-availability, image permissions, protocol declaration, administrative
+availability, image permissions, protocol declaration, release signature, administrative
 switches, configuration migration and credential route. It sends no
 provider requests, mints no credentials and starts no guest.
 
@@ -95,9 +100,11 @@ exercises dispatch with a synthetic CLI and can run in emulation.
 New builds include `agent-vm.json`, a small declaration of the architecture,
 protocol and source revision. Keep it alongside the kernel and initramfs.
 A malformed or incompatible declaration prevents launch. Legacy images
-without it require a handshake to identify the protocol. This declaration
-does not authenticate the image. Every real job still checks its own
-greeting before transferring inputs.
+without it require a handshake to identify the protocol and cannot meet
+a signed release requirement. Only the signed manifest authenticates
+the declaration and the image. Every real job still checks its own
+greeting before transferring inputs. The `signature` check reports
+`verified`, `not_required`, `blocked` or `skipped`.
 
 | Exit | Meaning |
 | --- | --- |

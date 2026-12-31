@@ -1472,6 +1472,12 @@ class RaptorConfig:
     )
 
     @staticmethod
+    def vm_policy_env() -> dict[str, str]:
+        """Preserve mandatory operator settings, including invalid empty values."""
+        names = ("RAPTOR_CC_VM_TRUSTED_SIGNERS",)
+        return {name: os.environ[name] for name in names if name in os.environ}
+
+    @staticmethod
     def llm_routing_env() -> dict:
         """The LLM routing family present in the real environment.
 
@@ -1489,6 +1495,7 @@ class RaptorConfig:
             if val:
                 env[var] = val
         env.update({name: val for name, val in os.environ.items() if name.startswith(RaptorConfig.LLM_ROUTING_ENV_PREFIXES) and val})
+        env.update(RaptorConfig.vm_policy_env())
         # The location of the operator's models config. Without it a worker
         # reads the default location and does not protect the chosen file.
         # Absolute, because a worker can start in another directory. Not in

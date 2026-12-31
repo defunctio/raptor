@@ -102,10 +102,11 @@ of the private test directory after verification.
 2. Build into a new private directory on each architecture. Compare the
    two inventories against their previous versions. Each lists the recipe
    digest, selected pins, installed Debian packages in the builder, locked
-   Python environment, and lockfile digest. The package list includes
+   Python environment, CLI digest and lockfile digest. The package list includes
    build dependencies and allows transitive changes to be reviewed.
    The manifest directly pins selected packages. It does not freeze the
-   Debian repository or authenticate the complete image.
+   Debian repository or authenticate the complete image. For a signed
+   deployment, [review and sign the new release](agent-vm-trust.md).
 3. Check the probe fixtures on each host. Verify the production image
    with the [readiness check](agent-vm.md#check-readiness) and the normal
    approval process. Set `RAPTOR_CC_VM_DIR` to the verified directory.
