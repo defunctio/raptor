@@ -47,7 +47,9 @@ send `G`, a lost connection leaves execution uncertain, even if the
 host has received zero output bytes. The run may have incurred charges.
 Do not rerun the job to recover its result or cost. For dispatcher jobs,
 use the original [settlement record](agent-vm-reconciliation.md) to
-check for delayed charges. A settled amount alone does not establish
+check for delayed charges. After a grant, the charge stays provisional
+until the caller processes any returned usage. A refused setup has no
+CLI report to process. A settled amount alone does not establish
 that the job finished or its report was published.
 
 The offline regression tests use a synthetic guest and a local dispatcher.

@@ -195,6 +195,17 @@ def _interrupt(monkeypatch, root, target, point):
         with capacity.reserve(time.monotonic() + 10):
             pass
         with patch("core.sandbox.run_agent_vm", _blocked):
+            first = journal.recover(ledger.job)
+            assert first["report_pending"] is committed
+            assert first["cost_is_lower_bound"] is committed
+            if committed:
+                # The dispatcher can drain before the caller processes a
+                # partial response. Use the same accounting path as a review.
+                from packages.llm_analysis.cc_dispatch import _envelope_usage
+
+                assert first["status"] == "unavailable"
+                _, charge = _envelope_usage(failure.value.stdout, "", ledger)
+                assert charge == 0
             for _ in range(2):
                 summary = journal.recover(ledger.job)
                 assert summary["status"] == "settled" and not summary["cost_is_lower_bound"]
