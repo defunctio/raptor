@@ -351,6 +351,7 @@ def run_cc_agent(
     mode = "proxy" if mandatory else _cc_credential_mode()
     creds = None
     booking = None
+    setup_refused = False
     recovery = ExitStack()
     try:
         try:
@@ -400,6 +401,11 @@ def run_cc_agent(
                 env=env, caller_label=caller_label, events_output=events_output,
                 proxy_hosts=hosts, dispatcher=child, recheck=recheck,
             )
+    except SandboxSetupError:
+        # A refused launch has no CLI envelope. Execution failures and
+        # timeouts may carry output, so leave those for the caller to parse.
+        setup_refused = True
+        raise
     finally:
         if trace:
             trace.move("settling")
@@ -411,7 +417,8 @@ def run_cc_agent(
                         ledger.dispatcher_usd = booked.dispatcher_usd
                         ledger.settlement = booked.settlement
                     if booking is not None:
-                        booking.finish(booked.dispatcher_usd, booked.settlement or "unavailable")
+                        booking.finish(booked.dispatcher_usd, booked.settlement or "unavailable",
+                                       setup_refused=setup_refused)
                     if trace:
                         trace.settlement = booked.settlement or "unavailable"
                 except LLMBudgetExceededError:
