@@ -158,10 +158,12 @@ class Booking:
     def handle(self) -> str:
         return self.path.stem
 
-    def finish(self, amount: float, status: str) -> None:
+    def finish(self, amount: float, status: str, *, setup_refused: bool = False) -> None:
         _check(status in STATES and _amount(amount))
         data = _read(self.path)
         data.update(initial_usd=amount, dispatcher_usd=amount, initial_status=status, dispatcher_status=status)
+        if setup_refused:
+            data["report_pending"] = False
         _write(self.path, data)
 
 
