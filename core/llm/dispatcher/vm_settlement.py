@@ -10,6 +10,7 @@ import os
 import re
 import stat
 import tempfile
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -79,7 +80,8 @@ def _handle(token_id: str, endpoint: str) -> str:
 
 
 @contextmanager
-def _locked(handle: str, *, wait: bool = True, create: bool = False) -> Iterator[Path]:
+def _locked(handle: str, *, wait: bool = True, create: bool = False,
+            retries: tuple[float, ...] = ()) -> Iterator[Path]:
     _check(re.fullmatch("[0-9a-f]{32}", handle) is not None)
     directory = _directory()
     # A separate inode stays locked across atomic replacements. A fork can
@@ -90,7 +92,16 @@ def _locked(handle: str, *, wait: bool = True, create: bool = False) -> Iterator
         info = os.fstat(fd)
         _check(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
                and info.st_nlink == 1 and not info.st_mode & 0o077)
-        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        for delay in (0.0, *retries):
+            if delay:
+                time.sleep(delay)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+                break
+            except BlockingIOError:
+                continue
+        else:
+            raise BlockingIOError("VM settlement record busy")
         yield directory / (handle + ".json")
     finally:
         os.close(fd)
@@ -200,7 +211,9 @@ def reported(handle: str, amount: float, *, dispatcher_floor: float = 0.0) -> tu
     """Return the best observed total even if the report needs a retry."""
     _check(_amount(amount) and _amount(dispatcher_floor))
     try:
-        with _locked(handle, wait=False) as path:
+        # The reviewer may release its ledger after a single call. Give
+        # brief recovery writes time to finish, never wait on a stuck owner.
+        with _locked(handle, wait=False, retries=(0.01, 0.02, 0.04, 0.08, 0.16)) as path:
             data = _read(path)
             restore_dispatcher = dispatcher_floor > data["dispatcher_usd"]
             if restore_dispatcher:
