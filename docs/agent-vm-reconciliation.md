@@ -58,6 +58,7 @@ cannot reduce the amount or certify a final zero.
 
 Reviewer records show `report_pending` until the caller has processed the
 CLI output and saved the result, even when there was no additional cost.
+A confirmed setup refusal has no CLI report and only needs dispatcher settlement.
 If the caller stops or a write fails, the recorded charge stays a lower
 bound. A dispatcher retry can recover its own charge but cannot complete
 the missing report. A settled dispatcher with an outstanding report shows
