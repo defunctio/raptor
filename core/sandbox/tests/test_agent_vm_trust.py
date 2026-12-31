@@ -305,6 +305,20 @@ def test_job_deadline_includes_signed_image_admission(release, monkeypatch, stag
     assert error.value.timeout == 0.25 and error.value.output == b""
 
 
+def test_probe_passes_its_remaining_budget_to_the_verifier(release, monkeypatch):
+    def timeout(cmd, **kwargs):
+        assert 0 < kwargs["timeout"] <= 3
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(runner, "_BOOT_TIMEOUT_S", 3)
+    monkeypatch.setattr(runner, "_boot", lambda *args: pytest.fail("expired probe booted"))
+    monkeypatch.setattr(trust, "subprocess", SimpleNamespace(
+        run=timeout, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError,
+    ))
+    with pytest.raises(TimeoutError):
+        runner.check_guest_boot()
+
+
 def test_verifier_timeout_is_private_and_fails_closed(release, monkeypatch):
     def timed_out(cmd, **kwargs):
         assert cmd[0] == "/usr/bin/ssh-keygen"

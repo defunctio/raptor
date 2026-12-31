@@ -174,7 +174,7 @@ def check_guest_boot() -> None:
 
 @_guard_key_launch
 def _probe(deadline: float) -> None:
-    vm = _runtime()
+    vm = _runtime(deadline=deadline)
     wire.remaining(deadline)
     with _boot(vm) as sock:
         _expect(sock, deadline, wire.frame(b"V", wire.VERSION))
