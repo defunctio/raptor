@@ -220,6 +220,9 @@ all returned text and reports as untrusted.
 
 ## Offline acceptance check
 
+For generated input transfer, startup and concurrent stream measurements,
+see [the offline transport benchmark](agent-vm-benchmark.md).
+
 The probe uses a synthetic CLI. For a separately approved production
 check, see the [manual provider checklist](agent-vm-provider-check.md).
 Its worksheet tool runs offline and cannot start a VM or contact a provider.
