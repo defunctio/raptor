@@ -115,10 +115,29 @@ def transfer_probe(request):
     Path("transfer.txt").write_bytes(b"0123456789abcdef" * (request["report"] // 16))
 
 
+def lifetime_probe():
+    """Return only an ephemeral boot identity, never a path or file body."""
+    assert Path("/probe-only").is_file() and os.geteuid() == 1000
+    assert Path.cwd() == Path("/run/work") and Path.home() == Path("/run/agent-home")
+    assert not os.getgroups() and [name for _, name in socket.if_nameindex()] == ["lo"]
+    assert not any(key.startswith(("ANTHROPIC_", "CLAUDE_", "AWS_", "RAPTOR_LLM_"))
+                   for key in os.environ)
+    for root in (Path.cwd(), Path.home(), Path("/tmp")):
+        # The same fixed names must be absent on every new boot.
+        with (root / ".single-use").open("xb") as marker:
+            marker.write(b"used")
+    identity = Path("/proc/sys/kernel/random/boot_id").read_bytes()
+    assert len(identity) == 37 and identity.endswith(b"\n")
+    count = os.write(1, identity)
+    assert count == len(identity)
+
+
 def main():
     if "--tools" in sys.argv:
         return dispatch_probe()
     request = json.load(sys.stdin)
+    if request == {"workload": "single-use"}:
+        return lifetime_probe()
     if request.get("workload") == "transport":
         return transfer_probe(request)
     target = Path(request["target"])
