@@ -160,6 +160,24 @@ def test_diagnose_proxy_route_checks_both_sockets_without_connecting(ready, monk
         assert doctor.diagnose()["checks"]["credentials"] == "blocked"
 
 
+def test_dispatcher_model_probe_never_logs_unrelated_settings(ready, monkeypatch, capsys, caplog):
+    with tempfile.TemporaryDirectory(dir="/tmp") as temp, socket.socket(socket.AF_UNIX) as worker, \
+            socket.socket(socket.AF_UNIX) as child:
+        admin = Path(temp) / "llm.sock"
+        worker.bind(str(admin))
+        child.bind(str(admin.with_name("llm-child.sock")))
+        monkeypatch.setenv("RAPTOR_LLM_SOCKET", str(admin))
+        monkeypatch.setenv(doctor.credentials.POLICY, "dispatcher-only")
+        monkeypatch.setenv("RAPTOR_CC_MODEL", "offline-model")
+        monkeypatch.setenv("RAPTOR_CC_FALLBACK_MODEL", "*")
+        monkeypatch.setenv("RAPTOR_CC_EFFORT", "private-effort-fixture")
+        monkeypatch.setattr(sys, "argv", ["doctor", "--json"])
+        assert doctor.main() == 2
+        out, err = capsys.readouterr()
+        assert json.loads(out)["checks"]["credentials"] == "blocked"
+        assert "private-effort-fixture" not in out + err + caplog.text
+
+
 @pytest.mark.parametrize("mode", ["missing", "disabled", "migration", "invalid"])
 def test_boot_is_independent_of_credential_readiness(ready, monkeypatch, mode):
     if mode == "missing":
