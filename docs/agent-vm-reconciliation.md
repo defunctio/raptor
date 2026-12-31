@@ -66,12 +66,17 @@ confirmed setup refusals and batch cancellations before the execution
 grant have no envelope and only need dispatcher settlement.
 
 While `report_pending` is true, a settled dispatcher shows `unavailable`
-in both the ledger and history. If the record is busy or a save fails, the
+in both the ledger and history. Saving a CLI report retries brief lock
+conflicts five times with a total of 310 ms of requested delays.
+If the record remains busy or a save fails, the
 caller receives the highest charge observed so far as a lower bound. If
 the initial save failed, reconciliation preserves the dispatcher's known
 minimum separately until the dispatcher confirms it. Retry
-`reconcile()` on the same ledger to retain the original CLI amount. A
-dispatcher retry can recover its own charge but cannot acknowledge a missing
+`reconcile()` on the same ledger to retain the original CLI amount.
+The built-in reviewer returns the observed amount and discards the ledger
+after this bounded attempt. In that case retain its result for manual
+review if the report is still missing. A dispatcher retry can recover its
+own charge but cannot acknowledge a missing
 report. Keep unresolved entries for operator review. Earlier records lack
 this marker and retain their original settlement interpretation.
 
