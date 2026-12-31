@@ -19,6 +19,7 @@ import pytest
 from core.llm.budget_errors import LLMBudgetExceededError
 from core.llm.dispatcher import client, vm_settlement as journal
 from core.sandbox.tests.test_agent_vm_policy import _operator
+from core.testing.module_bindings import patch_module_attribute
 from vm.agent import reconcile
 
 PUBLIC_ID = "7" * 16
@@ -177,7 +178,31 @@ def test_visible_but_unsynced_report_stays_pending_on_retry(route):
     route.spend.assert_not_called()
 
 
-def test_busy_report_uses_committed_total_without_waiting_and_can_retry(route):
+def test_single_report_call_survives_brief_recovery_contention(route, monkeypatch):
+    from core.llm.cc_agent import AgentSpend
+
+    with journal.begin(PUBLIC_ID, route.child, expect_report=True) as booking:
+        booking.finish(0.10, "settled")
+    ledger = AgentSpend(0.10, "unavailable", booking.handle)
+    attempts = []
+    lock = journal.fcntl.flock
+
+    def contended(fd, flags):
+        assert flags & journal.fcntl.LOCK_NB
+        attempts.append(flags)
+        if len(attempts) <= 2:
+            raise BlockingIOError
+        return lock(fd, flags)
+
+    with monkeypatch.context() as local:
+        patch_module_attribute(local, journal, "fcntl", "flock", contended)
+        assert ledger.reconcile(0.40) == 0.40
+    assert len(attempts) == 3 and ledger.settlement == "settled"
+    final = journal.recover(booking.handle)
+    assert final["reported_usd"] == 0.40 and not final["cost_is_lower_bound"]
+
+
+def test_busy_report_uses_committed_total_after_bounded_wait_and_can_retry(route):
     from core.llm.cc_agent import AgentSpend
 
     with journal.begin(PUBLIC_ID, route.child, expect_report=True) as booking:
