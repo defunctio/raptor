@@ -84,15 +84,19 @@ class AgentSpend:
     job: str | None = None
 
     def reconcile(self, reported_usd: float = 0.0) -> float:
+        from core.llm.cost import sanitize_cost
         from core.llm.dispatcher.client import reconcile_child_spend
 
         # Keep the highest sanitized report through a local write failure.
         # A retry with no new output must not acknowledge a lower amount.
         self._report_floor = reconcile_child_spend(self._report_floor, reported_usd)
-        amount = reconcile_child_spend(self.dispatcher_usd, self._report_floor)
+        dispatcher_floor = sanitize_cost(self.dispatcher_usd)
+        amount = max(dispatcher_floor, self._report_floor)
         if self.job:
             try:
-                recorded, self.settlement = vm_settlement.reported(self.job, self._report_floor)
+                recorded, self.settlement = vm_settlement.reported(
+                    self.job, self._report_floor, dispatcher_floor=dispatcher_floor,
+                )
                 amount = max(amount, recorded)
             except LLMBudgetExceededError:
                 raise
@@ -370,7 +374,7 @@ def run_cc_agent(
             if creds is not None and (mandatory or re.fullmatch("[0-9a-f]{16}", creds.token_id)):
                 booking = recovery.enter_context(vm_settlement.begin(
                     creds.token_id, creds.child_socket,
-                    expect_report=ledger is not None and config.capture_json_envelope,
+                    expect_report=ledger is not None and (config.stream_json or config.capture_json_envelope),
                 ))
                 creds = replace(creds, job=booking.handle)
                 if ledger is not None:
