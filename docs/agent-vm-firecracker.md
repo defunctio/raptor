@@ -14,7 +14,8 @@ A reduced worker environment preserves the operator setting. Do not set
 it in a project, target, prompt or guest.
 
 From a trusted checkout, inspect the host without changing the setting
-for future shells.
+for future shells. Use the default [local placement](agent-vm-placement.md).
+A nonlocal selection stops before any local inventory.
 
 ```sh
 RAPTOR_CC_VM_BACKEND=firecracker .venv/bin/python -I -B vm/agent/doctor.py --json

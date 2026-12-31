@@ -16,6 +16,17 @@ from pathlib import Path
 from core.config import agent_vm_trust
 
 BACKEND = "RAPTOR_CC_VM_BACKEND"
+PLACEMENT = "RAPTOR_CC_VM_PLACEMENT"
+
+
+class PlacementError(ValueError):
+    """Placement was refused before evaluating any local backend."""
+
+
+def requested_placement() -> str:
+    """Never interpret a setting as a worker address or echo arbitrary text."""
+    choice = os.environ.get(PLACEMENT, "local")
+    return choice if choice in ("local", "remote") else "invalid"
 
 
 def requested_backend() -> str:
@@ -24,8 +35,13 @@ def requested_backend() -> str:
     return choice if choice in ("qemu", "firecracker") else "invalid"
 
 
-def check_backend() -> None:
-    """Admission never chooses a replacement for an explicit request."""
+def check_local_qemu() -> None:
+    """The only admitted combination is a local QEMU guest."""
+    placement = requested_placement()
+    if placement == "remote":
+        raise PlacementError("Remote placement is unavailable. VM dispatch is blocked.")
+    if placement != "local":
+        raise PlacementError("Unsupported RAPTOR_CC_VM_PLACEMENT. VM dispatch is blocked.")
     backend = requested_backend()
     if backend == "firecracker":
         raise ValueError("Firecracker supports prerequisite checks only. VM dispatch is blocked.")
@@ -184,7 +200,7 @@ class AgentVM:
 
     @classmethod
     def discover(cls) -> AgentVM:
-        check_backend()
+        check_local_qemu()
         qemu, machine, accelerator = cls.host_hypervisor()
         kernel, initrd = cls.image_files()
         revision = cls.image_revision(kernel.parent, machine)

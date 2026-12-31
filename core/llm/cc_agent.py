@@ -325,9 +325,9 @@ def run_cc_agent(
     from core.llm.cc_proxy_hosts import proxy_hosts_for_cc_dispatch
     from core.llm.litellm_migration import require_migrated
     from core.sandbox import run_agent_vm
-    from core.sandbox.agent_vm.runner import require_supported_backend
+    from core.sandbox.agent_vm.runner import require_local_qemu
 
-    require_supported_backend()
+    require_local_qemu()
     if config.claude_bin != GUEST_AGENT or not config.strict_mcp:
         raise SandboxSetupError("Delegations require the guest CLI and strict MCP configuration")
     if cc_transport_disabled() or os.environ.get("RAPTOR_NO_CLAUDE"):
@@ -346,7 +346,7 @@ def run_cc_agent(
     try:
         try:
             config, model_env, models = _guest_models(config, proxy=mode == "proxy")
-            require_supported_backend()
+            require_local_qemu()
             if mandatory:
                 creds = _setup_cc_proxy_credentials(
                     config.budget_usd, config.timeout_s, caller_label, models=models, mandatory=True,

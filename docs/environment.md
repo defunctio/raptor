@@ -375,6 +375,7 @@ selection.
 | `RAPTOR_CC_STREAM_STDERR_CAP` | `8388608` (8 MiB) | Same head-plus-tail retention ceiling for the streamed child's stderr. |
 | `RAPTOR_CC_VM_DIR` | `~/.config/raptor/agent-vm` | Absolute path to the trusted Linux kernel and initramfs for delegated agents. See [Agent VMs](agent-vm.md) for installation and permissions. An unavailable VM blocks delegation. |
 | `RAPTOR_CC_VM_BACKEND` | `qemu` | The [Firecracker prerequisite check](agent-vm-firecracker.md) is read-only. The value `firecracker` blocks delegation and boot probes. Empty and unknown selections also block dispatch. |
+| `RAPTOR_CC_VM_PLACEMENT` | `local` | Only [local placement](agent-vm-placement.md) is available. Remote, empty and unknown selections block dispatch before any backend checks. |
 | `RAPTOR_CC_VM_MAX_GUESTS` | Automatic | Set an integer from 1 to 256 to lower the [local VM capacity limit](agent-vm.md#guest-capacity). This cannot raise the host ceiling. Invalid and empty values block launch. |
 | `RAPTOR_CC_VM_ACTIVITY` | Off | Set `1` to publish redacted, private job snapshots for the [local activity viewer](agent-vm-dashboard.md). The viewer runs separately. Unset the variable to stop publication for new jobs. |
 | `RAPTOR_CC_VM_TRUSTED_SIGNERS` | Unset | Absolute canonical path to an operator-owned OpenSSH public signer list outside the image. Any setting requires a [verified VM release](agent-vm-trust.md). An empty or missing list blocks delegation. |

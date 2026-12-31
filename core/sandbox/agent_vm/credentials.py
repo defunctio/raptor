@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.config.agent_vm import BACKEND, PLACEMENT
 from core.sandbox.errors import SandboxSetupError
 
 POLICY = "RAPTOR_CC_VM_CREDENTIAL_POLICY"
@@ -44,6 +45,11 @@ def checked_environment(
     child: Path | None, env: dict[str, str], proxy_hosts: Sequence[str],
 ) -> dict[str, str]:
     """A direct backend call must not select provider credentials under mandatory policy."""
+    # Never let a guest environment select a destination or carry a host
+    # routing setting. Retain the checked copy throughout input preparation.
+    env = env.copy()
+    if PLACEMENT in env or BACKEND in env:
+        raise SandboxSetupError("VM placement and backend are host-only settings")
     scoped = _active.get()
     if required() or scoped is not None:
         if scoped is None or child != scoped.child or proxy_hosts or env != scoped.env:

@@ -139,11 +139,13 @@ def run(commit: str, *, emulated: bool, qemu: Path | None = None) -> dict:
         if not native or arch == "unsupported":
             return dict(summary, status="unavailable", reason="unsupported_host")
         sys.path.insert(0, str(ROOT))
-        from core.config.agent_vm import check_backend
+        from core.config.agent_vm import PlacementError, check_local_qemu
         from core.sandbox.agent_vm.protocol import PROBE_VERSION
 
         try:
-            check_backend()
+            check_local_qemu()
+        except PlacementError:
+            return dict(summary, status="refused", reason="placement_blocked")
         except ValueError:
             return dict(summary, status="refused", reason="backend_blocked")
         summary["protocol"] = PROBE_VERSION.decode("ascii")
@@ -169,7 +171,7 @@ def run(commit: str, *, emulated: bool, qemu: Path | None = None) -> dict:
                 return dict(summary, status="refused", reason="probe_or_checkout_changed")
             phase = "exercise"
             # The probe subprocess uses a fresh environment.
-            check_backend()
+            check_local_qemu()
             results = _exercise(work, tool, requested, arch)
             if not _trusted(commit):
                 return dict(summary, status="refused", reason="checkout_changed")
