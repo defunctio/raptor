@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.config.vm_state import private_directory
 from core.llm.budget_errors import LLMBudgetExceededError
 from core.llm.cost import INCOMPLETE_SETTLEMENTS, sanitize_cost
 
@@ -29,19 +30,7 @@ def _check(ok: bool) -> None:
 
 
 def _directory() -> Path:
-    # VM input traversal and explicit grants both exclude .config.
-    home = Path.home()
-    _check(home.is_absolute() and home != Path("/"))
-    info = home.lstat()
-    _check(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022)
-    directory = home
-    for part in (".config", "raptor", "vm-settlements"):
-        directory = directory / part
-        directory.mkdir(mode=0o700, exist_ok=True)
-        info = directory.lstat()
-        _check(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
-               and not info.st_mode & (0o077 if part == "vm-settlements" else 0o022))
-    return directory
+    return private_directory("vm-settlements", create=True)
 
 
 def _endpoint(child: Path) -> str:
@@ -243,6 +232,14 @@ def reported(handle: str, amount: float, *, dispatcher_floor: float = 0.0) -> tu
         data = _read(_directory() / (handle + ".json"))
         logger.warning("VM settlement record busy, report needs a retry")
         return max(amount, dispatcher_floor, data["reported_usd"], data["dispatcher_usd"]), "unavailable"
+
+
+def observed_cost(handle: str) -> tuple[float, str]:
+    """Read one atomic booking without creating state, locking or contacting a dispatcher."""
+    _check(re.fullmatch("[0-9a-f]{32}", handle) is not None)
+    directory = private_directory("vm-settlements", create=False)
+    data = _read(directory / (handle + ".json"))
+    return max(data["dispatcher_usd"], data["reported_usd"]), _status(data)
 
 
 def history() -> Iterator[dict]:

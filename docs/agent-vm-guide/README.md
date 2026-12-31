@@ -5,8 +5,8 @@ All fonts, icons, illustrations, styles and scripts are embedded. The lab
 runs synthetic examples locally. It never launches a VM, requests a key or
 contacts a provider. Only an explicit click on a source or issue link opens
 GitHub. Use [the operator guide](../agent-vm.md) for installation and checks.
-[Issue #17](https://github.com/defunctio/raptor/issues/17) tracks the
-separate dashboard for real runs.
+For real jobs, use the separate [local VM activity viewer](../agent-vm-dashboard.md).
+The walkthrough never reads host activity.
 
 The walkthrough describes the [reviewed merge](https://github.com/defunctio/raptor/commit/f8368fd451cd6d2b96af4aa4b91c6ab3d1596b1e).
 The build tab separates its recorded results from [follow-up guest checks](https://github.com/defunctio/raptor/issues/6)

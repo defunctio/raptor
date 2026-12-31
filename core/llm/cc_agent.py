@@ -247,6 +247,9 @@ def _settle_cc_proxy_credentials(
     unpriced = spend.get("unpriced_requests")
     unscanned = spend.get("unscanned_requests")
     booked, settlement = vm_settlement.classify(spend, revoked)
+    trace = records.current()
+    if trace and trace.feed:
+        trace.feed.account(spend.get("requests_made"), spend.get("spent_usd"))
     if settlement != "settled":
         logger.warning("%s child-token settlement %s, recorded cost is a lower bound",
                        log_label, settlement)
@@ -387,6 +390,8 @@ def run_cc_agent(
                     expect_report=ledger is not None and (config.stream_json or config.capture_json_envelope),
                 ))
                 creds = replace(creds, job=booking.handle)
+                if trace and trace.feed:
+                    trace.feed.booking = booking.handle
                 if ledger is not None:
                     ledger.job = booking.handle
         except LLMBudgetExceededError:

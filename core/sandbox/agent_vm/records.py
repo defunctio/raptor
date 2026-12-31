@@ -12,9 +12,9 @@ from functools import wraps
 from core.llm.budget_errors import LLMBudgetExceededError
 from core.sandbox.errors import AgentVMExecutionError, SandboxSetupError
 
-from . import capacity, protocol
+from . import activity, capacity, protocol
 
-_PHASES = ("admission", "queued", "booting", "transfer", "running", "cleanup", "settling")
+PHASES = ("admission", "queued", "booting", "transfer", "running", "cleanup", "settling")
 _STATES = ("standalone", "unavailable", "pending", "unpriced", "settled", "not_started")
 _REASONS = ("completed", "nonzero", "timeout", "cancelled", "budget_stop", "setup_error", "execution_error", "failed")
 
@@ -23,7 +23,7 @@ class Trace:
     def __init__(self) -> None:
         self.started = time.monotonic_ns()
         self.phase = "admission"
-        self.elapsed = dict.fromkeys(_PHASES, 0)
+        self.elapsed = dict.fromkeys(PHASES, 0)
         self.inputs = hashlib.sha256()
         self.input_bytes = self.output_bytes = self.slots = 0
         self.transferred = self.cancelled = False
@@ -33,12 +33,16 @@ class Trace:
         self.policy = "unknown"
         self.revision: str | None = None
         self.manifest: str | None = None
+        self.feed = activity.publisher()
 
     def move(self, phase: str) -> None:
         now = time.monotonic_ns()
         self.elapsed[self.phase] += now - self.started
         self.phase = phase
         self.started = now
+        # Keep all optional I/O out of the supervisor shutdown path.
+        if self.feed and phase != "cleanup":
+            self.feed.update(self)
 
     def sent(self, tag: bytes, data: bytes) -> None:
         # Hash only successfully transferred, length-delimited file bodies.
@@ -47,18 +51,34 @@ class Trace:
             self.inputs.update(len(data).to_bytes(8, "big"))
             self.inputs.update(data)
             self.input_bytes += len(data)
+            if self.feed:
+                self.feed.update(self, progress=True)
 
-    def finish(self, reason: str) -> dict:
-        self.move(self.phase)
+    def received(self, length: int) -> None:
+        self.output_bytes += length
+        if self.feed:
+            self.feed.update(self, progress=True)
+
+    def measurements(self, now: int, reason: str | None) -> dict:
+        durations = self.elapsed.copy()
+        durations[self.phase] += now - self.started
         return {
-            "schema": 1, "runtime": "qemu-one-shot-v1", "protocol": protocol.VERSION.decode("ascii"),
+            "schema": 1,
             "accelerator": self.accelerator, "credential_policy": self.policy,
-            "image_revision": self.revision, "signed_manifest_sha256": self.manifest,
-            "input_sha256": self.inputs.hexdigest() if self.transferred else None,
             "input_bytes": self.input_bytes, "output_bytes": self.output_bytes,
             "vcpus": capacity.VCPUS, "guest_mib": capacity.GUEST_MIB, "slot_limit": self.slots,
-            "durations_ns": self.elapsed.copy(), "exit_reason": reason, "cleanup": self.cleanup,
+            "durations_ns": durations, "exit_reason": reason, "cleanup": self.cleanup,
             "settlement": self.settlement if self.settlement in _STATES else "unavailable",
+        }
+
+    def finish(self, reason: str) -> dict:
+        record = self.measurements(time.monotonic_ns(), reason)
+        if self.feed:
+            self.feed.update(self, final=record)
+        return {
+            **record, "runtime": "qemu-one-shot-v1", "protocol": protocol.VERSION.decode("ascii"),
+            "image_revision": self.revision, "signed_manifest_sha256": self.manifest,
+            "input_sha256": self.inputs.hexdigest() if self.transferred else None,
         }
 
 
@@ -71,6 +91,11 @@ def current() -> Trace | None:
 
 def export(record: dict) -> dict:
     """Rebuild a public subset. Never forward extensions, paths, hashes or IDs."""
+    return project(record, in_progress=False)
+
+
+def project(record: dict, *, in_progress: bool) -> dict:
+    """The same typed allowlist protects active snapshots and completed exports."""
     def number(value: object) -> int:
         if type(value) is not int or not 0 <= value < 2**63:
             raise ValueError("Invalid VM metric")
@@ -82,7 +107,6 @@ def export(record: dict) -> dict:
     for name, choices in (
         ("accelerator", ("kvm", "hvf", "tcg", "unknown")),
         ("credential_policy", ("dispatcher-only", "allow-standalone", "unknown")),
-        ("exit_reason", _REASONS),
         ("cleanup", ("not_started", "unconfirmed", "reaped")),
         ("settlement", _STATES),
     ):
@@ -90,9 +114,14 @@ def export(record: dict) -> dict:
         if type(value) is not str or value not in choices:
             raise ValueError("Invalid VM status")
         result[name] = value
+    reason = record["exit_reason"]
+    valid = reason is None if in_progress else type(reason) is str and reason in _REASONS
+    if not valid:
+        raise ValueError("Invalid VM exit reason")
+    result["exit_reason"] = reason
     for key in ("input_bytes", "output_bytes", "vcpus", "guest_mib", "slot_limit"):
         result[key] = number(record[key])
-    result["durations_ns"] = {name: number(record["durations_ns"][name]) for name in _PHASES}
+    result["durations_ns"] = {name: number(record["durations_ns"][name]) for name in PHASES}
     return result
 
 
