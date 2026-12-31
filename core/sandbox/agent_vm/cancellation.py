@@ -14,6 +14,10 @@ from core.llm.budget_errors import is_budget_exceeded_error
 _current: ContextVar[ReviewBatch | None] = ContextVar("review_batch", default=None)
 
 
+class ReviewBatchCancelled(CancelledError):
+    """The batch refused admission at a check before the execution grant."""
+
+
 class ReviewBatch:
     """Bind a batch to its worker threads without changing dispatch callbacks."""
 
@@ -36,7 +40,7 @@ class ReviewBatch:
 
     def check(self) -> None:
         if self.failure is not None:
-            raise CancelledError
+            raise ReviewBatchCancelled
 
     def run(self, work: Callable):
         token = _current.set(self)

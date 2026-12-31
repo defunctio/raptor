@@ -191,19 +191,22 @@ def reported(handle: str, amount: float, *, dispatcher_floor: float = 0.0) -> tu
     try:
         with _locked(handle, wait=False) as path:
             data = _read(path)
-            if dispatcher_floor > data["dispatcher_usd"]:
+            restore_dispatcher = dispatcher_floor > data["dispatcher_usd"]
+            if restore_dispatcher:
                 # A failed finish may have lost the original receipt. Keep
                 # its amount separate from CLI usage until recovery confirms it.
-                data.update(dispatcher_usd=dispatcher_floor, dispatcher_status="unavailable", report_pending=True)
+                data.update(dispatcher_usd=dispatcher_floor, dispatcher_status="unavailable")
             total = max(amount, data["reported_usd"], data["dispatcher_usd"])
-            if data["report_pending"] or amount > data["reported_usd"]:
+            save_report = data["report_pending"] or amount > data["reported_usd"]
+            if save_report or restore_dispatcher:
                 # A rename may be visible even after directory fsync fails.
-                # Commit the floor first, including on an unchanged retry.
-                data.update(reported_usd=max(amount, data["reported_usd"]), report_pending=True)
+                # Only a CLI report needs a separate acknowledgement.
+                data.update(reported_usd=max(amount, data["reported_usd"]), report_pending=save_report)
                 try:
                     _write(path, data)
-                    data["report_pending"] = False
-                    _write(path, data)
+                    if save_report:
+                        data["report_pending"] = False
+                        _write(path, data)
                 except LLMBudgetExceededError:
                     raise
                 except (OSError, ValueError, RuntimeError):
