@@ -2,11 +2,35 @@
 
 import io
 import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from vm.agent import provider_check as form
+
+
+def test_proxy_checklist_requires_an_authenticated_worker(monkeypatch):
+    from core.llm.dispatcher import spawn, spawn_worker
+
+    guide = Path(__file__).resolve().parents[3] / "docs/agent-vm-provider-check.md"
+    proxy = guide.read_text().split("**Proxy**", 1)[1].split("**Standalone**", 1)[0]
+    assert "core.llm.dispatcher.spawn_worker" in proxy
+    assert "authenticated worker" in proxy and "RAPTOR_LLM_SOCKET" in proxy
+
+    # Exercise the documented launcher with an inert descriptor and no child.
+    def launch(cmd, *, env, pass_fds):
+        assert env["RAPTOR_LLM_SOCKET"] == "worker.sock"
+        assert env["RAPTOR_CC_CREDENTIAL_MODE"] == "proxy"
+        assert pass_fds == (int(env["RAPTOR_LLM_TOKEN_FD"]),)
+        return SimpleNamespace(wait=lambda: 0)
+
+    monkeypatch.setenv("RAPTOR_CC_CREDENTIAL_MODE", "proxy")
+    monkeypatch.setattr(spawn, "subprocess", SimpleNamespace(Popen=launch))
+    with open(os.devnull, "rb") as inert:
+        dispatcher = SimpleNamespace(allocate_worker=lambda **kw: ("worker.sock", os.dup(inert.fileno())))
+        assert spawn_worker(dispatcher, ["fixture"], label="worksheet").wait() == 0
 
 
 def _run(monkeypatch, capsys, raw):

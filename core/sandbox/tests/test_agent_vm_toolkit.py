@@ -3,12 +3,16 @@
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from core.testing.module_bindings import patch_module_attribute
 from vm.agent import toolkit
+
+AGENT = Path(toolkit.__file__).parent
 
 
 @pytest.fixture
@@ -113,7 +117,7 @@ def test_invalid_recipes_are_refused_before_copy(recipe, tmp_path, problem):
 
 
 @pytest.mark.parametrize("problem", [
-    "symlink", "directory", "hardlink", "manifest", "writable", "shared", "fifo",
+    "symlink", "directory", "hardlink", "manifest", "writable", "shared", "group-manifest", "fifo",
     "digest", "large", "wrong-cpu", "short", "utf8", "nul", "relative",
 ])
 def test_refuse_untrusted_or_unverified_material(recipe, tmp_path, problem):
@@ -129,6 +133,8 @@ def test_refuse_untrusted_or_unverified_material(recipe, tmp_path, problem):
         file.chmod(0o666)
     elif problem == "shared":
         recipe.chmod(0o777)
+    elif problem == "group-manifest":
+        (recipe / "manifest.json").chmod(0o664)
     elif problem == "fifo":
         file.rename(other)
         os.mkfifo(file)
@@ -153,28 +159,93 @@ def test_refuse_untrusted_or_unverified_material(recipe, tmp_path, problem):
         toolkit.stage(recipe, tmp_path / "context", "x86_64")
 
 
-@pytest.mark.parametrize("state", ["present", "install", "mismatch"])
-def test_package_pins_are_enforced_and_verified(monkeypatch, state):
-    pins = {"python3": "3.13.5-1", "ripgrep": "14.1.1-1+b4"}
-    calls = []
-    results = iter([pins if state == "present" else {}, {} if state == "mismatch" else pins])
-    monkeypatch.setattr(toolkit, "_debian", lambda: next(results))
+def test_build_stages_private_recipe_even_when_tar_preserves_permissions(tmp_path):
+    # Use a tiny disposable tree and the real build script up to the Docker boundary.
+    root = tmp_path / "repo"
+    agent = root / "vm/agent"
+    agent.mkdir(parents=True)
+    for name in ("build", "toolkit.py", "probe"):
+        shutil.copyfile(AGENT / name, agent / name)
+    shutil.copytree(AGENT / "toolkit", agent / "toolkit")
+    for file in ("packages/file", "libexec/file", ".claude/skills/file", "pyproject.toml", "uv.lock",
+                 "core/sandbox/agent_vm/protocol.py"):
+        (root / file).parent.mkdir(parents=True, exist_ok=True)
+        (root / file).write_text("PROBE_VERSION = b'fixture'\n")
+    env = {"PATH": os.defpath, "HOME": str(tmp_path), "TMPDIR": str(tmp_path),
+           "GIT_CONFIG_NOSYSTEM": "1"}
+    subprocess.run(["git", "init", "-q", "--template="], cwd=root, env=env, check=True)
+    subprocess.run(["git", "add", "."], cwd=root, env=env, check=True)
+    # Resolve a tree without a commit. Override permissive Git defaults in the
+    # fixture and force tar to preserve archive modes as root would.
+    harness = """
+    git() {
+        if [ "$1" = rev-parse ]; then command git write-tree
+        else command git -c tar.umask=0000 "$@"; fi
+    }
+    tar() { command tar -p "$@"; }
+    docker() {
+        for context do :; done
+        cp -pR "$context/vm/agent/toolkit" "$HOME/extracted"
+        cat "$context/toolkit-packages"
+        exit 42
+    }
+    . "$0"
+    """
+    result = subprocess.run(
+        ["/bin/sh", "-c", harness, str(agent / "build"), "--probe", str(tmp_path / "image")],
+        cwd=root, env=env, stdout=subprocess.PIPE, text=True, timeout=30,
+    )
+    assert result.returncode == 42
+    extracted = tmp_path / "extracted"
+    assert extracted.stat().st_mode & 0o777 == 0o700
+    assert (extracted / "manifest.json").stat().st_mode & 0o777 == 0o600
+    assert any(arg.startswith("python3=") for arg in result.stdout.splitlines())
+    assert any(arg.startswith("ripgrep=") for arg in result.stdout.splitlines())
 
-    def fake(command, *, check):
-        assert check
-        calls.append(command)
 
-    patch_module_attribute(monkeypatch, toolkit, "subprocess", "run", fake)
-    if state == "mismatch":
-        with pytest.raises(ValueError):
-            toolkit._dependencies(pins)
+@pytest.mark.parametrize("preinstalled", [False, True])
+def test_initial_install_uses_pins_and_refuses_downgrades(tmp_path, preinstalled):
+    pins = {"python3": "3.13.5-1", "ripgrep": "1", "mount": "2:2-1"}
+    args = toolkit._builder_packages(pins)
+    (tmp_path / "toolkit-packages").write_text("\n".join(args) + "\n")
+    dockerfile = (AGENT / "Dockerfile").read_text()
+    assert dockerfile.count("apt-get install") == 1
+    install = dockerfile.split("RUN <<'PACKAGES'\n", 1)[1].split("\nPACKAGES\n", 1)[0]
+    # Simulate two available versions, with 2 the current default. Only the
+    # fake APT is available to this isolated builder step.
+    fake = """
+    apt-get() {
+        if [ "$1" = update ]; then return 0; fi
+        printf '%s\\n' "$@"
+        version=2
+        for arg do
+            case "$arg" in
+                ripgrep=1) version=1 ;;
+                APT::Get::allow-downgrades=false) forbid=1 ;;
+            esac
+        done
+        if [ "$NEWER" = 1 ] && [ "$version" = 1 ] && [ "$forbid" = 1 ]; then return 100; fi
+    }
+    """
+    result = subprocess.run(
+        ["/bin/bash", "-euo", "pipefail", "-c", fake + install], cwd=tmp_path,
+        env={"PATH": str(tmp_path), "NEWER": str(int(preinstalled))}, stdout=subprocess.PIPE, text=True,
+    )
+    assert result.returncode == (100 if preinstalled else 0)
+    assert result.stdout.splitlines() == [
+        "install", "-y", "--no-remove", "--no-install-recommends", "-o", "APT::Get::allow-downgrades=false",
+        "ca-certificates", "cpio", "gzip", "iproute2", "mount=2:2-1", "python3=3.13.5-1",
+        "python3-venv=3.13.5-1", "ripgrep=1",
+    ]
+
+
+@pytest.mark.parametrize("actual", ["1", "2", None])
+def test_inventory_checks_installed_versions_without_a_second_install(monkeypatch, actual):
+    packages = {"ripgrep": actual} if actual else {}
+    monkeypatch.setattr(toolkit, "_debian", lambda: packages)
+    patch_module_attribute(monkeypatch, toolkit, "subprocess", "run", lambda *a, **kw: pytest.fail("late install"))
+    if actual == "1":
+        assert toolkit._dependencies({"ripgrep": "1"}) == packages
     else:
-        assert toolkit._dependencies(pins) == pins
-    if state == "present":
-        assert not calls
-    else:
-        assert calls == [
-            ["/usr/bin/apt-get", "update"],
-            ["/usr/bin/apt-get", "install", "-y", "--no-remove", "--no-install-recommends",
-             "python3=3.13.5-1", "ripgrep=14.1.1-1+b4"],
-        ]
+        with pytest.raises(ValueError, match="toolkit pins"):
+            toolkit._dependencies({"ripgrep": "1"})

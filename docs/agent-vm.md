@@ -106,6 +106,9 @@ The JSON output reports `boot` independently of credential readiness.
 The route check inspects private socket metadata or the presence of
 supported environment settings. It cannot verify a listening service,
 provider permissions, credential validity, model availability or credit.
+Standalone Bedrock key pairs require the optional botocore SDK at launch.
+The doctor leaves this path unverified even when the pair is present.
+It can check for a directly supplied Bedrock bearer without using the SDK.
 No configuration values, private paths, secrets or guest messages are
 included in diagnostics.
 
