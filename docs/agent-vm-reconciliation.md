@@ -57,15 +57,18 @@ the CLI if one was available. The two sources describe the same usage.
 The reconciled amount is their maximum. A partial or malformed response
 cannot reduce the amount or certify a final zero.
 
-When calling `run_cc_agent` with an `AgentSpend` ledger and JSON envelope
-capture enabled, process the CLI output and call `ledger.reconcile(cost_usd)`.
+When calling `run_cc_agent` with an `AgentSpend` ledger and either JSON envelope
+capture or streaming JSON enabled, process the CLI result and call
+`ledger.reconcile(cost_usd)`.
 Call `ledger.reconcile()` even when there is no reported cost. This acknowledges
 the report after its amount has been saved durably. Plain-text jobs and
 confirmed setup refusals have no envelope and only need dispatcher settlement.
 
 While `report_pending` is true, a settled dispatcher shows `unavailable`
 in both the ledger and history. If the record is busy or a save fails, the
-caller receives the highest charge observed so far as a lower bound. Retry
+caller receives the highest charge observed so far as a lower bound. If
+the initial save failed, reconciliation preserves the dispatcher's known
+minimum separately until the dispatcher confirms it. Retry
 `reconcile()` on the same ledger to retain the original CLI amount. A
 dispatcher retry can recover its own charge but cannot acknowledge a missing
 report. Keep unresolved entries for operator review. Earlier records lack

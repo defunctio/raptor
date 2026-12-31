@@ -19,6 +19,7 @@ def unprivileged_binary(binary: str) -> bool:
     """A privileged Linux exec can clear the parent-death signal."""
     try:
         return (not os.stat(binary).st_mode & (stat.S_ISUID | stat.S_ISGID)
+                and hasattr(os, "listxattr")
                 and "security.capability" not in os.listxattr(binary))
     except OSError:
         return False
