@@ -357,6 +357,8 @@ own opt-in, limited history and separate read-only access.
 
 For generated input transfer, startup and concurrent stream measurements,
 see [the offline transport benchmark](agent-vm-benchmark.md).
+The [single-use boot experiment](agent-vm-prewarm.md) separately checks
+idle cost, invalidation and scratch isolation. Delegated jobs still start cold.
 
 The probe uses a synthetic CLI. For a separately approved production
 check, see the [manual provider checklist](agent-vm-provider-check.md).
