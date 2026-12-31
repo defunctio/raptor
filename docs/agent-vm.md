@@ -289,7 +289,12 @@ against known inputs. Byte totals count sent file bodies and accepted
 stdout, stderr and report bodies. Network traffic and framing are excluded.
 Phase durations use the host monotonic clock in nanoseconds. Cleanup stays
 unconfirmed unless the supervisor exits successfully. Settlement records
-the state at return. Use the separate recovery command for later updates.
+the state at return. A reviewer awaiting CLI accounting shows an incomplete
+status even if the dispatcher has finished. After processing the envelope,
+call `ledger.reconcile(reported_usd)` or `ledger.reconcile()` when there
+was no additional charge. Plain-text calls need no report acknowledgement.
+The original run record stays unchanged. Use the separate recovery command
+for later updates.
 
 Use `core.sandbox.agent_vm.records.export(ledger.vm_record)` to produce
 the redacted subset, also available on a completed delegation as

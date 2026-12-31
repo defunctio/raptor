@@ -13,6 +13,23 @@ from core.sandbox.errors import AgentVMExecutionError, SandboxSetupError
 from core.sandbox.tests.test_agent_vm_policy import _operator
 
 
+@pytest.mark.parametrize("capture,expected", [(True, "unavailable"), (False, "settled")])
+def test_run_record_reflects_outstanding_report_at_return(tmp_path, capture, expected):
+    ledger = cc_agent.AgentSpend()
+    result = subprocess.CompletedProcess([], 0, "", "")
+    result.sandbox_info = {}
+    with _operator(tmp_path), patch("core.sandbox.run_agent_vm", return_value=result):
+        cc_agent.run_cc_agent(
+            cc_agent.CCDispatchConfig(claude_bin=cc_agent.GUEST_AGENT, capture_json_envelope=capture),
+            target=tmp_path, prompt="fixture", caller_label="fixture", recheck=lambda: False, ledger=ledger,
+        )
+        assert ledger.settlement == ledger.vm_record["settlement"] == expected
+        assert result.sandbox_info["vm_record"]["settlement"] == expected
+        if capture:
+            assert ledger.reconcile() == 0 and ledger.settlement == "settled"
+            assert ledger.vm_record["settlement"] == expected
+
+
 @pytest.mark.parametrize("result,reason", [
     (0, "completed"), (1, "nonzero"), (CancelledError(), "cancelled"),
     (SandboxSetupError("fixture-private"), "setup_error"),

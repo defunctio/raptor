@@ -78,6 +78,7 @@ class AgentSpend:
     """One dispatch's host ledger, available even if the VM times out."""
 
     _report_floor: float = field(default=0.0, init=False, repr=False)
+    _total_floor: float = field(default=0.0, init=False, repr=False)
     dispatcher_usd: float = 0.0
     settlement: str | None = None
     job: str | None = None
@@ -94,10 +95,15 @@ class AgentSpend:
             try:
                 recorded, self.settlement = vm_settlement.reported(self.job, self._report_floor)
                 amount = max(amount, recorded)
+            except LLMBudgetExceededError:
+                raise
             except (OSError, ValueError, RuntimeError):
                 self.settlement = "unavailable"
                 logger.warning("Could not retain the VM report floor for recovery")
-        return amount
+        # Recovery can observe more usage than this dispatch originally saw.
+        # Keep that charge through read failures without attributing it to the CLI.
+        self._total_floor = max(self._total_floor, amount)
+        return self._total_floor
 
 
 def _guest_models(
@@ -368,7 +374,8 @@ def run_cc_agent(
             # Older integrations can return opaque IDs with no public format.
             if creds is not None and (mandatory or re.fullmatch("[0-9a-f]{16}", creds.token_id)):
                 booking = recovery.enter_context(vm_settlement.begin(
-                    creds.token_id, creds.child_socket, expect_report=ledger is not None,
+                    creds.token_id, creds.child_socket,
+                    expect_report=ledger is not None and config.capture_json_envelope,
                 ))
                 creds = replace(creds, job=booking.handle)
                 if ledger is not None:
@@ -407,12 +414,15 @@ def run_cc_agent(
                     booked = _settle_cc_proxy_credentials(creds, output, caller_label)
                     if ledger is not None:
                         ledger.dispatcher_usd = booked.dispatcher_usd
-                        ledger.settlement = booked.settlement
+                    settlement = booked.settlement
                     if booking is not None:
-                        booking.finish(booked.dispatcher_usd, booked.settlement or "unavailable",
-                                       setup_refused=setup_refused)
+                        settlement = booking.finish(
+                            booked.dispatcher_usd, settlement or "unavailable", setup_refused=setup_refused,
+                        )
+                    if ledger is not None:
+                        ledger.settlement = settlement
                     if trace:
-                        trace.settlement = booked.settlement or "unavailable"
+                        trace.settlement = settlement or "unavailable"
                 except LLMBudgetExceededError:
                     if ledger is not None:
                         ledger.settlement = "unavailable"

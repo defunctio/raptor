@@ -30,16 +30,34 @@ _MARKER = re.compile(r"([wa])-([1-9][0-9]{0,18})-([1-9][0-9]{0,2})")
 _lease: ContextVar[tuple[int, int] | None] = ContextVar("agent_vm_lease", default=None)
 _queue_fds: set[int] = set()
 _fork_lock = threading.Lock()
+_fork_owner: int | None = None
+
+
+def _before_fork() -> None:
+    global _fork_owner
+    _fork_lock.acquire()
+    _fork_owner = threading.get_ident()
+
+
+def _after_fork_parent() -> None:
+    global _fork_owner
+    # A first import during another before-hook can register the after-hooks
+    # too late to run our own before-hook. Never release another thread's lock.
+    if _fork_owner == threading.get_ident():
+        _fork_owner = None
+        _fork_lock.release()
 
 
 def _after_fork_child() -> None:
     """Unrelated non-exec children must never pin a gate or a ticket."""
+    global _fork_lock, _fork_owner
     try:
         # Close only our copies. LOCK_UN would release the parent's lock.
         for fd in _queue_fds:
             os.close(fd)
         _queue_fds.clear()
-        _fork_lock.release()
+        _fork_owner = None
+        _fork_lock = threading.Lock()
     except BaseException:
         # Python ignores exceptions from fork hooks. Don't continue with
         # uncertain ownership of the parent's descriptor numbers.
@@ -48,7 +66,7 @@ def _after_fork_child() -> None:
 
 # A plain exec of the supervisor uses pass_fds, without a Python preexec
 # callback. Its intentional copy survives the worker until teardown.
-os.register_at_fork(before=_fork_lock.acquire, after_in_parent=_fork_lock.release,
+os.register_at_fork(before=_before_fork, after_in_parent=_after_fork_parent,
                     after_in_child=_after_fork_child)
 
 

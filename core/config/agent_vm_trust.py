@@ -22,6 +22,19 @@ MIB = 1 << 20
 Fingerprint = tuple[int, ...]
 
 
+class VerificationDeadline(TimeoutError):
+    """The caller's budget expired during verification."""
+
+
+def _remaining(deadline: float) -> float:
+    from core.sandbox.agent_vm.protocol import remaining
+
+    try:
+        return remaining(deadline)
+    except TimeoutError as exc:
+        raise VerificationDeadline from exc
+
+
 def _require(ok: bool) -> None:
     if not ok:
         raise ValueError("invalid signed agent VM image")
@@ -55,12 +68,10 @@ def _read(path: Path, limit: int, seen: dict[Path, Fingerprint], *, digest: bool
         _require(_identity(os.fstat(fd)) == identity)
         with os.fdopen(fd, "rb", closefd=False) as stream:
             if digest:
-                from core.sandbox.agent_vm.protocol import remaining
-
                 checksum = hashlib.sha256()
                 while True:
                     if deadline is not None:
-                        remaining(deadline)
+                        _remaining(deadline)
                     chunk = stream.read(MIB)
                     if not chunk:
                         break
@@ -135,9 +146,9 @@ def manifest(image: Path, machine: str, seen: dict[Path, Fingerprint], *,
 def verify(image: Path, machine: str, *, deadline: float | None = None) -> ImageSeal | None:
     """Unset policy admits legacy unsigned builds only. Never ignore a partial configuration."""
     from core.config.agent_vm import _check_parents
-    from core.sandbox.agent_vm.protocol import remaining
 
     configured = os.environ.get(POLICY)
+    budget = None
     try:
         if configured is None:
             for file in (MANIFEST, SIGNATURE):
@@ -161,7 +172,7 @@ def verify(image: Path, machine: str, *, deadline: float | None = None) -> Image
         signature = image / SIGNATURE
         _read(signature, 16 * 1024, seen)
         signed = _read(image / MANIFEST, 2 * MIB, seen)
-        budget = remaining(deadline) if deadline is not None else None
+        budget = _remaining(deadline) if deadline is not None else None
         subprocess.run(
             [VERIFIER, "-Y", "verify", "-f", str(signers), "-I", PRINCIPAL,
              "-n", NAMESPACE, "-s", str(signature)],
@@ -176,9 +187,9 @@ def verify(image: Path, machine: str, *, deadline: float | None = None) -> Image
         return seal
     except TimeoutExpired:
         if budget is not None and budget <= 10:
-            raise TimeoutError from None
+            raise VerificationDeadline from None
         raise ValueError("agent VM signature or signed image verification failed") from None
-    except TimeoutError:
+    except VerificationDeadline:
         raise
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         raise ValueError("agent VM signature or signed image verification failed") from None
