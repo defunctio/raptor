@@ -529,7 +529,7 @@
     "core/sandbox/tests/test_agent_vm_capacity.py": "9cac37281ad2855e1e181ee4e4ada79b6cd8ba1e38381e92798111ca29cd1c33",
     "core/sandbox/tests/test_agent_vm_native.py": "cdb33dc52d241e1a22b9630ef60c2b18da616fdca3ac07c0d236c3aa49aee4fc",
     "core/sandbox/tests/test_agent_vm_policy.py": "35fb71e1ee0ce0f424867b4a5df360201061c432a4ec54d6fc269de68233ebfb",
-    "core/sandbox/tests/test_agent_vm_settlement.py": "ad2a3c0f6e6df22f78dd413f49ccf66e16e75d6c82cf2c3efd308c8447bd4e0f",
+    "core/sandbox/tests/test_agent_vm_settlement.py": "5b315e3e99b92c5c4d9878a2b4b62c97c6dfc9fa88c17739c23073e300b7f9a1",
     "core/sandbox/tests/test_agent_vm_toolkit.py": "85c81b53c688474d2d1ab1e10e58feb8290653e30227ef9f6c00e80d57cc9179",
     "core/sandbox/tests/test_agent_vm_trust.py": "943baddd2453e25971f0be06c9705f7dd55d0357091ce50371754bc031435406",
     "core/sandbox/tests/test_audit_failclosed.py": "da7607dc982a91af3e5d886e116f2bb9383d88342a3d6c2c653e13856f73218e",
