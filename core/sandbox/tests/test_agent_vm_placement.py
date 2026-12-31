@@ -212,7 +212,7 @@ def _interrupt(monkeypatch, root, target, point):
 @pytest.mark.parametrize("point", ["before", "policy", "grant", "after"])
 def test_local_channel_loss_never_replays_a_job(machine, monkeypatch, tmp_path, point):
     vm = config.AgentVM.discover()
-    monkeypatch.setattr(runner, "_runtime", lambda: vm)
+    monkeypatch.setattr(runner, "_runtime", lambda **kw: vm)
     machine.reply = _READY if point == "grant" else _READY + wire.frame(b"1", b"review probe") + _DONE
     _interrupt(monkeypatch, tmp_path, machine.target, point)
     assert machine.stopped

@@ -15,12 +15,19 @@ import subprocess
 import sys
 
 
+def unprivileged_binary(binary: str) -> bool:
+    """A privileged Linux exec can clear the parent-death signal."""
+    try:
+        return (not os.stat(binary).st_mode & (stat.S_ISUID | stat.S_ISGID)
+                and "security.capability" not in os.listxattr(binary))
+    except OSError:
+        return False
+
+
 def _bind_parent(supervisor: int, binary: str) -> None:
     """Ask Linux to stop the machine if its supervisor disappears."""
-    # A privileged exec can clear PDEATHSIG. This process needs no new
-    # privileges. Device access, if applicable, belongs to the original UID.
-    if (os.stat(binary).st_mode & (stat.S_ISUID | stat.S_ISGID)
-            or "security.capability" in os.listxattr(binary)):
+    # Recheck immediately before exec even when discovery already succeeded.
+    if not unprivileged_binary(binary):
         raise SystemExit(1)
     # Run in a fresh interpreter, never a preexec_fn in a threaded worker.
     # Check parentage *after* arming the signal to cover death before prctl.

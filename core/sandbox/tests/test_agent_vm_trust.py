@@ -271,6 +271,55 @@ def test_do_not_prepare_ambiguous_or_incomplete_manifest(release, kind):
         trust.manifest(release.image, "q35", {})
 
 
+@pytest.mark.parametrize("stage", ["verifier", "hash", "discovery"])
+def test_job_deadline_includes_signed_image_admission(release, monkeypatch, stage):
+    now = [20.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr(runner, "time", clock)
+    monkeypatch.setattr(wire, "time", clock)
+
+    def verify(cmd, **kwargs):
+        assert kwargs["timeout"] == 0.25
+        if stage == "verifier":
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        if stage == "hash":
+            now[0] += 0.5
+
+    monkeypatch.setattr(trust, "subprocess", SimpleNamespace(
+        run=verify, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError,
+    ))
+    discover = VM.discover
+
+    def slow_discovery(**kwargs):
+        vm = discover(**kwargs)
+        assert stage == "discovery"
+        now[0] += 0.5
+        return vm
+
+    monkeypatch.setattr(VM, "discover", slow_discovery)
+    for name in ("_boot", "_route", "snapshot", "open_root"):
+        monkeypatch.setattr(runner, name, lambda *a, **kw: pytest.fail("expired job progressed"))
+    with pytest.raises(subprocess.TimeoutExpired) as error:
+        runner.run_agent_vm([wire.AGENT], target=release.root, prompt="sample",
+                            timeout=0.25, env={}, proxy_hosts=[], caller_label="test")
+    assert error.value.timeout == 0.25 and error.value.output == b""
+
+
+@pytest.mark.fresh_process
+def test_probe_passes_its_remaining_budget_to_the_verifier(release, monkeypatch):
+    def timeout(cmd, **kwargs):
+        assert 0 < kwargs["timeout"] <= 3
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(runner, "_BOOT_TIMEOUT_S", 3)
+    monkeypatch.setattr(runner, "_boot", lambda *args: pytest.fail("expired probe booted"))
+    monkeypatch.setattr(trust, "subprocess", SimpleNamespace(
+        run=timeout, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError,
+    ))
+    with pytest.raises(TimeoutError):
+        runner.check_guest_boot()
+
+
 def test_verifier_timeout_is_private_and_fails_closed(release, monkeypatch):
     def timed_out(cmd, **kwargs):
         assert cmd[0] == "/usr/bin/ssh-keygen"
