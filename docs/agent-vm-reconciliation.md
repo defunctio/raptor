@@ -61,8 +61,9 @@ When calling `run_cc_agent` with an `AgentSpend` ledger and either JSON envelope
 capture or streaming JSON enabled, process the CLI result and call
 `ledger.reconcile(cost_usd)`.
 Call `ledger.reconcile()` even when there is no reported cost. This acknowledges
-the report after its amount has been saved durably. Plain-text jobs and
-confirmed setup refusals have no envelope and only need dispatcher settlement.
+the report after its amount has been saved durably. Plain-text jobs,
+confirmed setup refusals and batch cancellations before the execution
+grant have no envelope and only need dispatcher settlement.
 
 While `report_pending` is true, a settled dispatcher shows `unavailable`
 in both the ledger and history. If the record is busy or a save fails, the
