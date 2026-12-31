@@ -282,6 +282,22 @@ def test_dispatch_registers_before_launch_and_recovers_with_the_real_local_dispa
             assert captured[0] not in path.read_text()
 
 
+def test_refused_setup_needs_dispatcher_recovery_but_has_no_cli_report(tmp_path):
+    from core.llm import cc_agent as agent
+    from core.sandbox import SandboxSetupError
+
+    ledger = agent.AgentSpend()
+    with _operator(tmp_path), patch("core.sandbox.run_agent_vm", side_effect=SandboxSetupError("refused")):
+        with patch.object(client, "child_token_spend", side_effect=OSError), pytest.raises(SandboxSetupError):
+            agent.run_cc_agent(
+                agent.CCDispatchConfig(claude_bin=agent.GUEST_AGENT), target=tmp_path / "target",
+                caller_label="fixture", prompt="sample", recheck=lambda: False, ledger=ledger,
+            )
+        prior, = journal.history()
+        assert prior["cost_is_lower_bound"] and not prior["report_pending"]
+        assert journal.recover(ledger.job)["status"] == "settled"
+
+
 def test_unwritable_or_unsafe_ledger_cannot_start_a_chargeable_job(tmp_path):
     from core.llm import cc_agent as agent
     from core.sandbox import SandboxSetupError
