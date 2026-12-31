@@ -1,6 +1,7 @@
 """Exercise the measurement peer and saved summaries without a hypervisor."""
 
 import json
+import os
 import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from core.sandbox.agent_vm import capacity
 from core.sandbox.agent_vm import protocol as wire
 from core.testing.module_bindings import patch_module_attribute
 from vm.agent import benchmark
@@ -92,9 +94,15 @@ def test_generated_profiles_count_all_rounds_and_repetitions(tmp_path, monkeypat
 
 @pytest.mark.parametrize("problem", [
     "untrusted", "count", "override", "native", "build", "mismatch", "run", "relay_timeout",
+    "invalid_cap", "valid_cap", "no_cap",
 ])
-def test_refuse_incomplete_evidence_and_private_details(monkeypatch, problem):
+def test_probe_admission_and_evidence(monkeypatch, problem):
     revision = "a" * 40
+    monkeypatch.setattr(capacity, "_resources", lambda: (9, 16384))
+    monkeypatch.delenv(capacity.MAX_GUESTS, raising=False)
+    if problem in ("invalid_cap", "valid_cap"):
+        monkeypatch.setenv(capacity.MAX_GUESTS, "" if problem == "invalid_cap" else "1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "ignored")
     monkeypatch.setattr(benchmark.acceptance, "_trusted", lambda commit: problem != "untrusted")
     monkeypatch.setattr(benchmark.AgentVM, "host_platform", lambda: ("x86_64", "q35", "kvm"))
     monkeypatch.setattr(benchmark.acceptance, "_hypervisor",
@@ -102,6 +110,7 @@ def test_refuse_incomplete_evidence_and_private_details(monkeypatch, problem):
     patch_module_attribute(monkeypatch, benchmark, "shutil", "which", lambda *a: "docker")
 
     def build(cmd, **kwargs):
+        assert problem != "invalid_cap"
         if problem == "build":
             raise OSError("private")
         image = Path(cmd[-1])
@@ -113,6 +122,10 @@ def test_refuse_incomplete_evidence_and_private_details(monkeypatch, problem):
         }))
 
     def measure(*args):
+        if problem in ("valid_cap", "no_cap"):
+            assert "ANTHROPIC_API_KEY" not in os.environ
+            assert capacity.limit() == (1 if problem == "valid_cap" else 4)
+            return {}
         if problem == "relay_timeout":
             raise benchmark._TrialFailure("relay_timeout") from TimeoutError("private")
         assert problem == "run"
@@ -122,7 +135,10 @@ def test_refuse_incomplete_evidence_and_private_details(monkeypatch, problem):
     monkeypatch.setattr(benchmark, "_measure", measure)
     data = benchmark.run(revision, 0 if problem == "count" else 1, False,
                          Path("private") if problem == "override" else None)
-    if problem in ("untrusted", "count", "override"):
+    if problem in ("valid_cap", "no_cap"):
+        assert data["status"] == "passed"
+        return
+    if problem in ("untrusted", "count", "override", "invalid_cap"):
         assert data["status"] == "refused"
     elif problem == "native":
         assert data["status"] == "unavailable"

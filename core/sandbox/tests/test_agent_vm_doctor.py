@@ -223,6 +223,20 @@ def test_boot_is_independent_of_credential_readiness(ready, monkeypatch, mode):
     assert "private-fixture" not in json.dumps(result)
 
 
+def test_bedrock_pair_requires_runtime_resolution_but_bearer_is_direct(ready, monkeypatch):
+    monkeypatch.setitem(sys.modules, "botocore", None)
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "private-fixture")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "private-fixture")
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    result = doctor.diagnose()
+    assert result["checks"]["credentials"] == result["status"] == "unverified"
+    assert "botocore" in str(result["remediation"])
+    assert "private-fixture" not in json.dumps(result)
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "private-fixture")
+    assert doctor.diagnose()["checks"]["credentials"] == "passed"
+
+
 def test_capability_query_gets_a_clean_environment(monkeypatch):
     def query(args, **kwargs):
         assert set(kwargs["env"]) == {"LANG", "HOME", "PATH"}

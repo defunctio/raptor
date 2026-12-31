@@ -77,6 +77,7 @@ class _CredentialConfigurationError(RuntimeError):
 class AgentSpend:
     """One dispatch's host ledger, available even if the VM times out."""
 
+    _report_floor: float = field(default=0.0, init=False, repr=False)
     dispatcher_usd: float = 0.0
     settlement: str | None = None
     job: str | None = None
@@ -85,15 +86,16 @@ class AgentSpend:
     def reconcile(self, reported_usd: float = 0.0) -> float:
         from core.llm.dispatcher.client import reconcile_child_spend
 
-        try:
-            amount = reconcile_child_spend(self.dispatcher_usd, reported_usd)
-        except OverflowError:
-            # Unrepresentable CLI metadata must not erase a real booking.
-            return self.dispatcher_usd
-        if self.job and amount > self.dispatcher_usd:
+        # Keep the highest sanitized report through a local write failure.
+        # A retry with no new output must not acknowledge a lower amount.
+        self._report_floor = reconcile_child_spend(self._report_floor, reported_usd)
+        amount = reconcile_child_spend(self.dispatcher_usd, self._report_floor)
+        if self.job:
             try:
-                vm_settlement.reported(self.job, amount)
+                recorded, self.settlement = vm_settlement.reported(self.job, self._report_floor)
+                amount = max(amount, recorded)
             except (OSError, ValueError, RuntimeError):
+                self.settlement = "unavailable"
                 logger.warning("Could not retain the VM report floor for recovery")
         return amount
 
@@ -122,6 +124,13 @@ def _guest_models(
         env["ANTHROPIC_MODEL"] = primary
         models = list(dict.fromkeys(m for m in (primary, fallback, *env.values()) if m))
     return replace(config, model=primary or None, fallback_model=fallback or None), env, models
+
+
+def _valid_guest_models(models: list[str] | None) -> bool:
+    """Scope checks shared by static readiness and the dispatcher grant."""
+    return bool(models) and all(
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,255}", name) for name in models
+    )
 
 
 def _cc_child_socket() -> Path:
@@ -157,7 +166,7 @@ def _setup_cc_proxy_credentials(
         if (worker.is_symlink() or not worker.is_socket() or worker.stat().st_uid != os.geteuid()
                 or worker.stat().st_nlink != 1):
             raise _CredentialConfigurationError("missing private dispatcher worker socket")
-        if not models or not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,255}", name) for name in models):
+        if not _valid_guest_models(models):
             raise _CredentialConfigurationError("dispatcher-only requires explicit guest model identifiers")
     minted = mint_child_token(
         budget_usd=budget, models=models, ttl_s=timeout_s + 600, label=caller_label,
@@ -360,7 +369,9 @@ def run_cc_agent(
             # Only the dispatcher's public correlation ID may go to disk.
             # Older integrations can return opaque IDs with no public format.
             if creds is not None and (mandatory or re.fullmatch("[0-9a-f]{16}", creds.token_id)):
-                booking = recovery.enter_context(vm_settlement.begin(creds.token_id, creds.child_socket))
+                booking = recovery.enter_context(vm_settlement.begin(
+                    creds.token_id, creds.child_socket, expect_report=ledger is not None,
+                ))
                 creds = replace(creds, job=booking.handle)
                 if trace and trace.feed:
                     trace.feed.booking = booking.handle
