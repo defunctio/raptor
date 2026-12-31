@@ -99,11 +99,14 @@ def _hypervisor(arch: str, requested: str, override: Path | None) -> Path | None
 
 
 def _exercise(work: Path, qemu: Path, requested: str, arch: str) -> dict:
+    from core.sandbox.agent_vm import capacity
+
     report = work / "results.xml"
     home = work / "home"
     home.mkdir(mode=0o700)
     # Drop CLI settings, provider variables, test selection and plugin options.
     env = {
+        **capacity.operator_env(),
         "PATH": f"{Path(sys.executable).parent}:{os.defpath}", "HOME": str(home),
         "TMPDIR": str(work), "XDG_DATA_HOME": str(home / "data"),
         "RAPTOR_DIR": str(ROOT), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
@@ -140,12 +143,17 @@ def run(commit: str, *, emulated: bool, qemu: Path | None = None) -> dict:
             return dict(summary, status="unavailable", reason="unsupported_host")
         sys.path.insert(0, str(ROOT))
         from core.config.agent_vm import check_backend
+        from core.sandbox.agent_vm import capacity
         from core.sandbox.agent_vm.protocol import PROBE_VERSION
+        from core.sandbox.errors import SandboxSetupError
 
         try:
             check_backend()
+            capacity.operator_env()
         except ValueError:
             return dict(summary, status="refused", reason="backend_blocked")
+        except SandboxSetupError:
+            return dict(summary, status="refused", reason="invalid_guest_limit")
         summary["protocol"] = PROBE_VERSION.decode("ascii")
         tool = _hypervisor(arch, requested, qemu)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -174,6 +182,8 @@ def run(commit: str, *, emulated: bool, qemu: Path | None = None) -> dict:
             if not _trusted(commit):
                 return dict(summary, status="refused", reason="checkout_changed")
             summary.update(results)
+    except SandboxSetupError:
+        return dict(summary, status="refused", reason="invalid_guest_limit")
     except (OSError, ValueError, subprocess.SubprocessError, ET.ParseError):
         return dict(summary, status="failed", reason=f"{phase}_failed")
     return summary

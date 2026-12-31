@@ -51,10 +51,18 @@ for the previous process's in-memory bookings.
 ## Read the audit history
 
 For each job the host retains the initial dispatcher amount and status,
-the latest dispatcher amount and status, and a higher cost reported by
+the latest dispatcher amount and status, and the highest cost reported by
 the CLI if one was available. The two sources describe the same usage.
 The reconciled amount is their maximum. A partial or malformed response
 cannot reduce the amount or certify a final zero.
+
+Reviewer records show `report_pending` until the caller has processed the
+CLI output and saved the result, even when there was no additional cost.
+If the caller stops or a write fails, the recorded charge stays a lower
+bound. A dispatcher retry can recover its own charge but cannot complete
+the missing report. A settled dispatcher with an outstanding report shows
+`unavailable`. Keep that entry for operator review. Earlier records lack
+this marker and retain their original settlement interpretation.
 
 Use **one** `reconciled_usd` value per `job`. A retry returns
 `increase_usd` for the change observed in that transaction. A second retry
