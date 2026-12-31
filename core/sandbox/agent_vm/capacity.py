@@ -29,35 +29,32 @@ _CGROUP = Path("/sys/fs/cgroup")
 _MARKER = re.compile(r"([wa])-([1-9][0-9]{0,18})-([1-9][0-9]{0,2})")
 _lease: ContextVar[tuple[int, int] | None] = ContextVar("agent_vm_lease", default=None)
 _queue_fds: set[int] = set()
-_fork_lock = threading.Lock()
-_fork_owner: int | None = None
+# Keep ownership in the lock even if the before-hook is interrupted on acquire.
+_fork_lock = threading.RLock()
 
 
 def _before_fork() -> None:
-    global _fork_owner
     _fork_lock.acquire()
-    _fork_owner = threading.get_ident()
 
 
 def _after_fork_parent() -> None:
-    global _fork_owner
-    # A first import during another before-hook can register the after-hooks
-    # too late to run our own before-hook. Never release another thread's lock.
-    if _fork_owner == threading.get_ident():
-        _fork_owner = None
+    try:
         _fork_lock.release()
+    except RuntimeError:
+        # First import during another before-hook can skip our acquire.
+        # RLock leaves another thread's lock untouched in that case.
+        pass
 
 
 def _after_fork_child() -> None:
     """Unrelated non-exec children must never pin a gate or a ticket."""
-    global _fork_lock, _fork_owner
+    global _fork_lock
     try:
         # Close only our copies. LOCK_UN would release the parent's lock.
         for fd in _queue_fds:
             os.close(fd)
         _queue_fds.clear()
-        _fork_owner = None
-        _fork_lock = threading.Lock()
+        _fork_lock = threading.RLock()
     except BaseException:
         # Python ignores exceptions from fork hooks. Don't continue with
         # uncertain ownership of the parent's descriptor numbers.
