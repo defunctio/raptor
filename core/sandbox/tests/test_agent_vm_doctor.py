@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock
@@ -139,8 +140,22 @@ def test_legacy_image_probe_only_reads_the_greeting_and_closes(ready, monkeypatc
                 assert peer.recv(1) == b""
                 exited.append(True)
 
+    # The probe starts its deadline before queueing and key admission.
+    # Model 250 ms of elapsed setup without sleeping or changing the wire clock.
+    started = time.monotonic() - 0.25
+    expect = runner._expect
+
+    def handshake(channel, deadline, data):
+        assert deadline == started + runner._BOOT_TIMEOUT_S
+        if greeting == "silent":
+            # Bound only the deliberately unanswered read. Keep the real
+            # admission budget and never extend the caller's deadline.
+            deadline = min(deadline, time.monotonic() + 0.1)
+        expect(channel, deadline, data)
+
+    patch_module_attribute(monkeypatch, runner, "time", "monotonic", lambda: started)
     monkeypatch.setattr(runner, "_boot", boot)
-    monkeypatch.setattr(runner, "_BOOT_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(runner, "_expect", handshake)
     result = doctor.diagnose(probe=True)
     assert exited == [True]
     if greeting == "compatible":
