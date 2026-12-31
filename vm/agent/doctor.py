@@ -57,9 +57,9 @@ def _credential_route() -> tuple[str, str]:
     # The actual launcher can obtain short-lived cloud credentials. Do
     # not call its provider SDK, inspect profiles or read login files.
     if bedrock:
-        present = bool(os.environ.get("AWS_BEARER_TOKEN_BEDROCK") or (
-            os.environ.get("AWS_ACCESS_KEY_ID") and os.environ.get("AWS_SECRET_ACCESS_KEY")
-        ))
+        # Only the bearer is passed directly. Even an ambient key pair
+        # depends on the optional SDK successfully resolving it at launch.
+        present = bool(os.environ.get("AWS_BEARER_TOKEN_BEDROCK"))
     else:
         present = not alternate and any(os.environ.get(key) for key in ANTHROPIC_FIRST_PARTY_AUTH_VARS)
     return "standalone", "passed" if present else "unverified"
@@ -142,7 +142,10 @@ def diagnose(*, probe: bool = False) -> dict:
     elif checks["credentials"] == "unverified" and policy == "dispatcher-only":
         hints.append("Set an explicit primary model for every delegated job. Token minting is checked at launch.")
     elif checks["credentials"] == "unverified":
-        hints.append("Confirm a supported standalone credential route or configure the dispatcher.")
+        if route == "standalone" and os.environ.get("CLAUDE_CODE_USE_BEDROCK"):
+            hints.append("Check the optional botocore installation and Bedrock credential resolution at launch.")
+        else:
+            hints.append("Confirm a supported standalone credential route or configure the dispatcher.")
 
     boot = "not_requested"
     if probe:
