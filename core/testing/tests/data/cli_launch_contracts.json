@@ -526,6 +526,7 @@
     "core/sandbox/tests/pipe_host.py": "b11e01696e4167a02dfe78f1b036da61af62f9614f3e71f8d3f07c2c5aff74fe",
     "core/sandbox/tests/socket_server.py": "ea1f08384fd16cb00f2a05002b4e5a0899ed867359cf10470ee7df20875130d6",
     "core/sandbox/tests/test_agent_vm.py": "a88ec7d7cb03f0fce25bc3a616167a830e7a361d13340aef07e707c9d0b973b5",
+    "core/sandbox/tests/test_agent_vm_lifetime.py": "e0f7de57a2c47f89e1e266abcda5a308ddebc8c2a2ed698d7834ff6b20e7cbd7",
     "core/sandbox/tests/test_agent_vm_native.py": "30c638d6fe97582ece6725c69d1384241b56661613b35692a36b8e9fb45c72e7",
     "core/sandbox/tests/test_agent_vm_policy.py": "4be7f7cd24e817db40ce252adc8f2416bcfb16015fe3787769bdaea63434e1a1",
     "core/sandbox/tests/test_agent_vm_settlement.py": "723df571e7efeebc36a13d35e8dd705c994ed1dc24989b8a47ec5be5eb0bae33",
@@ -24083,6 +24084,14 @@
       "count": 1,
       "contract": "non-cli-probe",
       "purpose": "Kill an isolated test worker and verify its supervised stand-in releases its lock after forced shutdown."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_lifetime.py",
+      "scope": "test_supervisor_loss_while_guest_ignores_eof.observe",
+      "signature": "ed5f16d592d8f1024ea4f75d1e66495fc1fb428a38bc4cb056ab240bf1f0ef7f",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Record the isolated supervisor for an inert stand-in to verify kernel cleanup when the supervisor itself is killed."
     },
     {
       "path": "core/sandbox/tests/test_agent_vm_native.py",
