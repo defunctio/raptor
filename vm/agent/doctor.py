@@ -1,0 +1,178 @@
+"""Inspect the local production VM configuration and optionally verify a boot."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from core.config.agent_vm import AgentVM
+from core.llm import cc_agent
+from core.llm.cc_adapter import cc_transport_disabled
+from core.llm.litellm_migration import migration_required
+from core.sandbox.agent_vm import protocol, runner
+from core.sandbox.errors import SandboxSetupError
+from core.security.credential_env import ANTHROPIC_FIRST_PARTY_AUTH_VARS
+
+EXIT = {"static_checks_passed": 0, "boot_verified": 0, "boot_failed": 1, "blocked": 2, "unverified": 3}
+ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, SandboxSetupError)
+
+
+def _credential_route() -> tuple[str, str]:
+    """Inspect policy and presence only. Never acquire or test a credential."""
+    try:
+        mode = cc_agent._cc_credential_mode()
+    except SandboxSetupError:
+        return "unknown", "blocked"
+    bedrock = bool(os.environ.get("CLAUDE_CODE_USE_BEDROCK"))
+    alternate = os.environ.get("CLAUDE_CODE_USE_VERTEX") or os.environ.get("CLAUDE_CODE_USE_FOUNDRY")
+    if mode == "proxy":
+        try:
+            if alternate and not bedrock:
+                return "proxy", "blocked"
+            child = cc_agent._cc_child_socket()
+            runner.check_child_socket(child)
+            worker = child.with_name("llm.sock")
+            if (worker.is_symlink() or not worker.is_socket() or worker.stat().st_uid != os.geteuid()):
+                return "proxy", "blocked"
+        except ERRORS:
+            return "proxy", "blocked"
+        return "proxy", "passed"
+
+    # The actual launcher can obtain short-lived cloud credentials. Do
+    # not call its provider SDK, inspect profiles or read login files.
+    if bedrock:
+        # Only the bearer is passed directly. Even an ambient key pair
+        # depends on the optional SDK successfully resolving it at launch.
+        present = bool(os.environ.get("AWS_BEARER_TOKEN_BEDROCK"))
+    else:
+        present = not alternate and any(os.environ.get(key) for key in ANTHROPIC_FIRST_PARTY_AUTH_VARS)
+    return "standalone", "passed" if present else "unverified"
+
+
+def diagnose(*, probe: bool = False) -> dict:
+    """Return fixed labels and hints only, even when a check raises with private details."""
+    checks: dict[str, str] = {}
+    hints = []
+    arch = machine = accelerator = None
+    tool = None
+    try:
+        arch, machine, accelerator = AgentVM.host_platform()
+        checks["platform"] = "passed"
+    except ERRORS:
+        checks["platform"] = "blocked"
+        hints.append("Use native x86-64 or ARM64 Linux or macOS.")
+    checks["qemu"] = checks["accelerator"] = "skipped"
+    if arch and accelerator:
+        try:
+            tool = AgentVM.system_qemu(arch)
+            checks["qemu"] = "passed"
+        except ERRORS:
+            checks["qemu"] = "blocked"
+            hints.append("Install native system QEMU and check its executable and parent permissions.")
+        try:
+            AgentVM.check_accelerator(accelerator)
+            if tool:
+                if not AgentVM.advertises_accelerator(tool, accelerator):
+                    raise ValueError
+                checks["accelerator"] = "passed"
+        except ERRORS:
+            checks["accelerator"] = "blocked"
+            hints.append("Enable KVM and grant this user read/write access to /dev/kvm."
+                         if accelerator == "kvm" else "Enable HVF and install an HVF-capable signed QEMU.")
+
+    checks["protocol"] = "skipped"
+    try:
+        kernel, _ = AgentVM.image_files()
+        checks["image"] = "passed"
+    except FileNotFoundError:
+        checks["image"] = "blocked"
+        hints.append("Build the production image and set RAPTOR_CC_VM_DIR to its absolute directory.")
+    except ERRORS:
+        checks["image"] = "blocked"
+        hints.append("Check image ownership and permissions. Use regular single-link production files.")
+    else:
+        if machine:
+            try:
+                declared = AgentVM.image_protocol(kernel.parent, machine)
+                checks["protocol"] = "declared" if declared else "unverified"
+            except ERRORS:
+                checks["protocol"] = "blocked"
+                hints.append("Rebuild the image with this host architecture and protocol.")
+
+    try:
+        transport = not (cc_transport_disabled() or os.environ.get("RAPTOR_NO_CLAUDE"))
+        checks["transport"] = "passed" if transport else "blocked"
+        if not transport:
+            hints.append("Delegation is administratively disabled. Check operator policy.")
+        checks["migration"] = "blocked" if migration_required() else "passed"
+    except ERRORS:
+        checks["migration"] = "blocked"
+    if checks["migration"] == "blocked":
+        hints.append("Resolve the legacy provider configuration using docs/llm.md.")
+    route, checks["credentials"] = _credential_route()
+    if checks["credentials"] == "blocked":
+        hints.append("Check the credential mode, supported provider and both private dispatcher sockets.")
+    elif checks["credentials"] == "unverified":
+        if route == "standalone" and os.environ.get("CLAUDE_CODE_USE_BEDROCK"):
+            hints.append("Check the optional botocore installation and Bedrock credential resolution at launch.")
+        else:
+            hints.append("Confirm a supported standalone credential route or configure the dispatcher.")
+
+    boot = "not_requested"
+    if probe:
+        boot = "blocked"
+        # Credential readiness is independent. A boot needs no network or account.
+        if all(checks[key] in ("passed", "declared", "unverified")
+               for key in ("platform", "qemu", "accelerator", "image", "protocol")):
+            try:
+                runner.check_guest_boot()
+            except (*ERRORS, protocol.ProtocolError):
+                boot = "failed"
+                hints.append("Check native acceleration and rebuild the production image for this checkout.")
+            else:
+                boot = "verified"
+                checks["protocol"] = "verified"
+    if checks["protocol"] == "unverified":
+        hints.append("No protocol declaration. Run --probe or rebuild the production image.")
+    status = "boot_verified" if boot == "verified" else "static_checks_passed"
+    if boot == "failed":
+        status = "boot_failed"
+    elif "blocked" in checks.values():
+        status = "blocked"
+    elif "unverified" in checks.values():
+        status = "unverified"
+    return {
+        "schema": 1, "status": status, "architecture": arch, "accelerator": accelerator,
+        "credential_route": route, "checks": checks, "boot": boot, "remediation": hints,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--probe", action="store_true", help="boot, read the greeting and stop without sending data")
+    parser.add_argument("--json", action="store_true", help="print a machine-readable summary")
+    args = parser.parse_args()
+    report = diagnose(probe=args.probe)
+    if args.json:
+        print(json.dumps(report, sort_keys=True))
+    else:
+        print("Agent VM", report["status"].replace("_", " "))
+        print("  Host", report["architecture"] or "unsupported", report["accelerator"] or "")
+        print("  Credential route", report["credential_route"])
+        for check, value in report["checks"].items():
+            print(f"  {check:14} {value}")
+        print("  Guest boot    ", report["boot"].replace("_", " "))
+        for hint in report["remediation"]:
+            print("-", hint)
+    return EXIT[report["status"]]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
