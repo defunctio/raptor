@@ -232,10 +232,20 @@ def test_invalid_samples_are_never_served_or_repaired(feed, tmp_path, change):
         elif change == "nan":
             data["usd"] = float("nan")
         sample.write_text(json.dumps(data))
-    state = sample.lstat()
+        if change == "phase":
+            # A read may advance atime even when the reader changes no bytes.
+            os.utime(sample, ns=(0, sample.stat().st_mtime_ns))
+
+    def unchanged_fields():
+        info = sample.lstat()
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_uid,
+                info.st_gid, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    state = unchanged_fields()
     frame = activity.snapshot(b"test")
     assert frame["jobs"] == [] and frame["skipped"] == 1
-    assert "private-fixture" not in json.dumps(frame) and sample.lstat() == state
+    assert "private-fixture" not in json.dumps(frame) and unchanged_fields() == state
+
 
 def test_expiration_and_count_limits_do_not_evict_live_writers(feed, monkeypatch):
     monkeypatch.setattr(activity, "MAX_JOBS", 3)
