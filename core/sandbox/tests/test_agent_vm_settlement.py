@@ -9,7 +9,7 @@ import stat
 import subprocess
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -110,6 +110,27 @@ def test_retry_retains_dispatcher_minimum_after_failed_finish(route, recover_fir
     route.spend.return_value.update(spent_usd=0.75)
     assert journal.recover(booking.handle)["status"] == "settled"
     assert ledger.reconcile() == 0.75 and ledger.settlement == "settled"
+
+
+def test_dispatcher_only_retry_never_creates_a_report_obligation(route):
+    from core.llm.cc_agent import AgentSpend
+
+    with journal.begin(PUBLIC_ID, route.child, expect_report=False) as booking:
+        with patch.object(journal, "_write", side_effect=OSError), pytest.raises(OSError):
+            booking.finish(0.75, "settled")
+    ledger = AgentSpend(0.75, "unavailable", booking.handle)
+    written = []
+    write = journal._write
+
+    def save(path, data):
+        written.append(data["report_pending"])
+        write(path, data)
+
+    with patch.object(journal, "_write", side_effect=save):
+        assert ledger.reconcile() == 0.75 and ledger.settlement == "unavailable"
+    assert written == [False]
+    final = journal.recover(booking.handle)
+    assert final["status"] == "settled" and final["reconciled_usd"] == 0.75
 
 
 def test_recovered_total_survives_failed_save_and_later_failed_read(route):
@@ -391,6 +412,32 @@ def test_only_json_dispatch_with_a_ledger_requires_report_acknowledgment(tmp_pat
             assert ledger.reconcile() == 0.40 and ledger.settlement == "settled"
         final, = journal.history()
         assert not final["report_pending"] and not final["cost_is_lower_bound"]
+
+
+@pytest.mark.parametrize("before_grant", [True, False])
+def test_only_confirmed_batch_refusal_clears_report_on_cancellation(tmp_path, before_grant):
+    from core.llm import cc_agent as agent
+    from core.sandbox.agent_vm.cancellation import ReviewBatch
+
+    batch = ReviewBatch()
+    ledger = agent.AgentSpend()
+
+    def cancel(*args, **kwargs):
+        batch.cancel(RuntimeError("fixture"))
+        if before_grant:
+            batch.check()
+        # An unspecified cancellation is not proof the guest never ran.
+        raise CancelledError
+
+    with _operator(tmp_path), patch("core.sandbox.run_agent_vm", side_effect=cancel):
+        with pytest.raises(CancelledError):
+            batch.run(lambda: agent.run_cc_agent(
+                agent.CCDispatchConfig(claude_bin=agent.GUEST_AGENT), target=tmp_path / "target",
+                caller_label="fixture", prompt="sample", recheck=lambda: False, ledger=ledger,
+            ))
+        retry = journal.recover(ledger.job)
+        assert retry["report_pending"] is not before_grant
+        assert ledger.settlement == retry["status"] == ("settled" if before_grant else "unavailable")
 
 
 def test_refused_setup_needs_dispatcher_recovery_but_has_no_cli_report(tmp_path):

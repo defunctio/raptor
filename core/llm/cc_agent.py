@@ -17,6 +17,7 @@ from core.llm.cc_adapter import CCDispatchConfig
 from core.llm.budget_errors import LLMBudgetExceededError
 from core.llm.dispatcher import vm_settlement
 from core.sandbox.agent_vm import credentials, records
+from core.sandbox.agent_vm.cancellation import ReviewBatchCancelled
 from core.sandbox.agent_vm.protocol import AGENT as GUEST_AGENT
 from core.sandbox.agent_vm.protocol import PORT, PROMPT
 from core.sandbox.agent_vm.protocol import RAPTOR as GUEST_RAPTOR
@@ -413,9 +414,9 @@ def run_cc_agent(
                 env=env, caller_label=caller_label, events_output=events_output,
                 proxy_hosts=hosts, dispatcher=child, recheck=recheck,
             )
-    except SandboxSetupError:
-        # A refused launch has no CLI envelope. Execution failures and
-        # timeouts may carry output, so leave those for the caller to parse.
+    except (SandboxSetupError, ReviewBatchCancelled):
+        # Batch admission checks run before the grant. A running guest is
+        # stopped via its channel and may still have produced a CLI report.
         setup_refused = True
         raise
     finally:
