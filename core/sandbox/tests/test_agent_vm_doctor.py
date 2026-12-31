@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock
@@ -25,7 +26,7 @@ VM = config.AgentVM
 
 
 @pytest.fixture
-def ready(tmp_path, monkeypatch):
+def ready(tmp_path, monkeypatch, vm_capacity):
     image = tmp_path / "private-fixture"
     image.mkdir(mode=0o700)
     for name in ("vmlinuz", "initramfs.cpio.gz"):
@@ -67,6 +68,15 @@ def test_static_check_does_not_boot_or_expose_values(ready, monkeypatch, capsys)
     assert result["status"] == "static_checks_passed" and result["boot"] == "not_requested"
     assert result["checks"]["protocol"] == "declared"
     assert result["credential_route"] == "standalone"
+    assert result["vm_slot_limit"] == 1
+
+
+def test_probe_refuses_invalid_capacity_before_boot(ready, monkeypatch):
+    monkeypatch.setenv("RAPTOR_CC_VM_MAX_GUESTS", "")
+    monkeypatch.setattr(runner, "check_guest_boot", lambda: pytest.fail("unexpected boot"))
+    result = doctor.diagnose(probe=True)
+    assert result["status"] == "blocked" and result["checks"]["capacity"] == "blocked"
+    assert result["vm_slot_limit"] == 0 and result["boot"] == "blocked"
 
 
 @pytest.mark.parametrize("reason,check", [
@@ -130,8 +140,22 @@ def test_legacy_image_probe_only_reads_the_greeting_and_closes(ready, monkeypatc
                 assert peer.recv(1) == b""
                 exited.append(True)
 
+    # The probe starts its deadline before queueing and key admission.
+    # Model 250 ms of elapsed setup without sleeping or changing the wire clock.
+    started = time.monotonic() - 0.25
+    expect = runner._expect
+
+    def handshake(channel, deadline, data):
+        assert deadline == started + runner._BOOT_TIMEOUT_S
+        if greeting == "silent":
+            # Bound only the deliberately unanswered read. Keep the real
+            # admission budget and never extend the caller's deadline.
+            deadline = min(deadline, time.monotonic() + 0.1)
+        expect(channel, deadline, data)
+
+    patch_module_attribute(monkeypatch, runner, "time", "monotonic", lambda: started)
     monkeypatch.setattr(runner, "_boot", boot)
-    monkeypatch.setattr(runner, "_BOOT_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(runner, "_expect", handshake)
     result = doctor.diagnose(probe=True)
     assert exited == [True]
     if greeting == "compatible":
