@@ -9,6 +9,7 @@ import threading
 import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -168,6 +169,31 @@ def _unrelated_fork():
         os.close(write)
         if child:
             assert os.waitpid(child, 0) == (child, 0)
+
+
+def test_capacity_import_during_fork_preparation_does_not_abort_child(tmp_path):
+    # CPython can run newly registered after-hooks without their before-hook
+    # on this first fork. Use a clean interpreter to exercise both orders.
+    script = """
+import logging, os, sys
+sys.path.insert(0, os.getcwd())
+errors = []
+sys.unraisablehook = errors.append
+
+def load_capacity():
+    import core.sandbox.agent_vm.capacity
+
+os.register_at_fork(before=load_capacity)
+for _ in range(2):
+    pid = os.fork()
+    if not pid:
+        os._exit(int(bool(errors)))
+    assert os.waitpid(pid, 0) == (pid, 0)
+    assert not errors and "core.sandbox.agent_vm.capacity" in sys.modules
+"""
+    root = Path(__file__).resolve().parents[3]
+    subprocess.run([sys.executable, "-I", "-B", "-c", script], check=True, timeout=20,
+                   cwd=root, env={"HOME": str(tmp_path), "PATH": os.defpath, "RAPTOR_DIR": str(root)})
 
 
 def test_unrelated_fork_does_not_retain_a_completed_slot(vm_capacity):

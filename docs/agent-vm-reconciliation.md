@@ -3,8 +3,9 @@
 For jobs issued by the RAPTOR dispatcher, the host creates a private
 accounting record before giving the guest a scoped grant. A worker holds
 an exclusive lock through execution, revocation and the first settlement
-attempt. The operating system releases that lock even on abrupt worker
-death. Recovery only revokes a grant and reads the dispatcher's accounting.
+attempt. The lock is released when the last copy of the descriptor closes.
+A forked child can keep it open after the worker exits.
+Recovery only revokes a grant and reads the dispatcher's accounting.
 It never starts an agent, contacts a model, mints a token or repeats the job.
 
 ## Check outstanding work
@@ -56,13 +57,18 @@ the CLI if one was available. The two sources describe the same usage.
 The reconciled amount is their maximum. A partial or malformed response
 cannot reduce the amount or certify a final zero.
 
-Reviewer records show `report_pending` until the caller has processed the
-CLI output and saved the result, even when there was no additional cost.
-A confirmed setup refusal has no CLI report and only needs dispatcher settlement.
-If the caller stops or a write fails, the recorded charge stays a lower
-bound. A dispatcher retry can recover its own charge but cannot complete
-the missing report. A settled dispatcher with an outstanding report shows
-`unavailable`. Keep that entry for operator review. Earlier records lack
+When calling `run_cc_agent` with an `AgentSpend` ledger and JSON envelope
+capture enabled, process the CLI output and call `ledger.reconcile(cost_usd)`.
+Call `ledger.reconcile()` even when there is no reported cost. This acknowledges
+the report after its amount has been saved durably. Plain-text jobs and
+confirmed setup refusals have no envelope and only need dispatcher settlement.
+
+While `report_pending` is true, a settled dispatcher shows `unavailable`
+in both the ledger and history. If the record is busy or a save fails, the
+caller receives the highest charge observed so far as a lower bound. Retry
+`reconcile()` on the same ledger to retain the original CLI amount. A
+dispatcher retry can recover its own charge but cannot acknowledge a missing
+report. Keep unresolved entries for operator review. Earlier records lack
 this marker and retain their original settlement interpretation.
 
 Use **one** `reconciled_usd` value per `job`. A retry returns
