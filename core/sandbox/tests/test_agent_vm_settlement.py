@@ -67,6 +67,68 @@ def test_delayed_usage_replaces_floor_once_and_retains_higher_cli_cost(route):
     assert journal.recover(handle)["reconciled_usd"] == 0.8
 
 
+def test_report_write_failure_never_certifies_a_lower_dispatcher_total(route, caplog):
+    from core.llm.cc_agent import AgentSpend
+
+    with journal.begin(PUBLIC_ID, route.child, expect_report=True) as booking:
+        booking.finish(0.10, "settled")
+    ledger = AgentSpend(0.10, "settled", booking.handle)
+    with patch.object(journal, "_write", side_effect=OSError("private-fixture")):
+        assert ledger.reconcile(0.40) == 0.40
+    assert ledger.settlement == "unavailable" and "private-fixture" not in caplog.text
+    prior, = journal.history()
+    assert prior["report_pending"] and prior["cost_is_lower_bound"]
+    retry = journal.recover(booking.handle)
+    assert retry["reconciled_usd"] == 0.10 and retry["status"] == "unavailable"
+    assert retry["increase_usd"] == 0 and retry["cost_is_lower_bound"]
+
+    # A retry without the original CLI envelope still has the in-memory floor.
+    assert ledger.reconcile() == 0.40 and ledger.settlement == "settled"
+    final = journal.recover(booking.handle)
+    assert not final["report_pending"] and not final["cost_is_lower_bound"]
+    assert final["increase_usd"] == 0 and final["reconciled_usd"] == 0.40
+    route.spend.assert_not_called()
+
+
+@pytest.mark.parametrize("reported", [0.0, 0.25, 0.75, 0.90])
+def test_dispatcher_recovery_cannot_complete_an_interrupted_report(route, reported):
+    with journal.begin(PUBLIC_ID, route.child, expect_report=True) as booking:
+        booking.finish(0.10, "pending")
+    recovered = journal.recover(booking.handle)
+    assert recovered["dispatcher_usd"] == 0.75 and recovered["cost_is_lower_bound"]
+    assert recovered["report_pending"] and recovered["status"] == "unavailable"
+    assert journal.recover(booking.handle)["increase_usd"] == 0
+    journal.reported(booking.handle, reported)
+    done = journal.recover(booking.handle)
+    assert not done["report_pending"] and not done["cost_is_lower_bound"]
+    assert done["reconciled_usd"] == max(0.75, reported)
+    route.spend.assert_called_once()
+
+
+def test_legacy_booking_is_read_without_rewriting_then_upgraded_on_retry(route):
+    handle = _pending(route)
+    path = journal._directory() / (handle + ".json")
+    legacy = json.loads(path.read_bytes())
+    legacy.update(schema=1, status=legacy.pop("dispatcher_status"))
+    del legacy["report_pending"]
+    path.write_text(json.dumps(legacy))
+    prior, = journal.history()
+    assert prior["status"] == "pending" and json.loads(path.read_bytes()) == legacy
+    assert journal.recover(handle)["status"] == "settled"
+    assert json.loads(path.read_bytes())["schema"] == 2
+
+
+def test_listing_distinguishes_an_empty_history_from_an_unreadable_one(route, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["reconcile"])
+    assert reconcile.main() == 0
+    assert json.loads(capsys.readouterr().out) == {"jobs": []}
+    _pending(route)
+    with patch.object(Path, "iterdir", side_effect=PermissionError("private-fixture")):
+        assert reconcile.main() == 2
+    assert json.loads(capsys.readouterr().out) == {"status": "unavailable"}
+    route.spend.assert_not_called()
+
+
 def test_dead_worker_leaves_only_a_public_reference_and_releases_lock(route, tmp_path):
     # Exit without running any Python finalizers, as in a killed worker.
     program = """
@@ -197,7 +259,7 @@ def test_dispatch_registers_before_launch_and_recovers_with_the_real_local_dispa
 
     def inspect(cmd, **kwargs):
         record, = journal.history()
-        assert record["job"] == ledger.job and record["cost_is_lower_bound"]
+        assert record["job"] == ledger.job and record["cost_is_lower_bound"] and record["report_pending"]
         with pytest.raises(BlockingIOError):
             journal.recover(record["job"])
         captured.append(kwargs["env"]["ANTHROPIC_AUTH_TOKEN"])

@@ -100,6 +100,7 @@ def test_mandatory_local_mint_and_cleanup(tmp_path, bedrock):
 @pytest.mark.parametrize("fault", [
     "unset-route", "missing-child", "missing-worker", "missing-model", "wildcard", "missing-worker-token",
     "malformed", "missing-token", "missing-scope", "different-scope", "expired", "over-budget",
+    "session-default", "invalid-aux",
 ])
 def test_missing_route_or_scope_never_falls_back(tmp_path, fault):
     with (
@@ -124,6 +125,15 @@ def test_missing_route_or_scope_never_falls_back(tmp_path, fault):
             assert doctor.diagnose()["checks"]["credentials"] == "unverified"
         elif fault == "wildcard":
             os.environ["RAPTOR_CC_MODEL"] = "*"
+            assert doctor.diagnose()["checks"]["credentials"] == "blocked"
+        elif fault == "session-default":
+            os.environ["RAPTOR_CC_MODEL"] = "session-default"
+            with patch.dict(os.environ, {"ANTHROPIC_MODEL": "local-model"}):
+                assert doctor.diagnose()["checks"]["credentials"] == "passed"
+            assert doctor.diagnose()["checks"]["credentials"] == "unverified"
+        elif fault == "invalid-aux":
+            os.environ["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = "*"
+            assert doctor.diagnose()["checks"]["credentials"] == "blocked"
         elif fault == "missing-worker-token":
             mint.side_effect = RuntimeError("private-fixture")
         elif fault == "malformed":
@@ -142,6 +152,8 @@ def test_missing_route_or_scope_never_falls_back(tmp_path, fault):
             _call(tmp_path)
         assert "private-fixture" not in str(error.value)
         launch.assert_not_called()
+        if fault in {"missing-model", "session-default", "wildcard", "invalid-aux"}:
+            mint.assert_not_called()
         if fault in {"missing-token", "missing-scope", "different-scope", "expired", "over-budget"}:
             revoke.assert_called_once_with(receipt["token_id"])
 

@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
@@ -26,7 +27,29 @@ _MAX_WAITING = 256
 _ROOT = Path("/tmp")
 _CGROUP = Path("/sys/fs/cgroup")
 _MARKER = re.compile(r"([wa])-([1-9][0-9]{0,18})-([1-9][0-9]{0,2})")
-_lease: ContextVar[int | None] = ContextVar("agent_vm_lease", default=None)
+_lease: ContextVar[tuple[int, int] | None] = ContextVar("agent_vm_lease", default=None)
+_queue_fds: set[int] = set()
+_fork_lock = threading.Lock()
+
+
+def _after_fork_child() -> None:
+    """Unrelated non-exec children must never pin a gate or a ticket."""
+    try:
+        # Close only our copies. LOCK_UN would release the parent's lock.
+        for fd in _queue_fds:
+            os.close(fd)
+        _queue_fds.clear()
+        _fork_lock.release()
+    except BaseException:
+        # Python ignores exceptions from fork hooks. Don't continue with
+        # uncertain ownership of the parent's descriptor numbers.
+        os._exit(126)
+
+
+# A plain exec of the supervisor uses pass_fds, without a Python preexec
+# callback. Its intentional copy survives the worker until teardown.
+os.register_at_fork(before=_fork_lock.acquire, after_in_parent=_fork_lock.release,
+                    after_in_child=_after_fork_child)
 
 
 @dataclass(frozen=True)
@@ -70,16 +93,24 @@ def _resources() -> tuple[int, int]:
     return cpus, memory // (1024 * 1024)
 
 
-def limit() -> int:
-    """Reserve a logical CPU and 1 GiB for the host plus 512 MiB per QEMU."""
-    cap = os.environ.get(MAX_GUESTS, "256")
+def operator_env() -> dict[str, str]:
+    """The only host capacity setting to preserve in clean probe environments."""
+    cap = os.environ.get(MAX_GUESTS)
+    if cap is None:
+        return {}
     if not re.fullmatch("[1-9][0-9]{0,2}", cap) or int(cap) > 256:
         raise SandboxSetupError(f"Set {MAX_GUESTS} to an integer between 1 and 256")
+    return {MAX_GUESTS: cap}
+
+
+def limit() -> int:
+    """Reserve a logical CPU and 1 GiB for the host plus 512 MiB per QEMU."""
+    cap = int(operator_env().get(MAX_GUESTS, "256"))
     try:
         cpus, memory = _resources()
     except (OSError, ValueError) as exc:
         raise SandboxSetupError("Cannot determine agent VM host capacity") from exc
-    slots = min(int(cap), (cpus - 1) // VCPUS, (memory - 1024) // (GUEST_MIB + 512))
+    slots = min(cap, (cpus - 1) // VCPUS, (memory - 1024) // (GUEST_MIB + 512))
     if slots < 1:
         raise SandboxSetupError("A guest requires at least 3 logical CPUs and 4608 MiB including headroom")
     return slots
@@ -87,8 +118,8 @@ def limit() -> int:
 
 def supervisor_fds() -> tuple[int, ...]:
     """The supervisor holds this lease until QEMU is reaped, even on worker loss."""
-    descriptor = _lease.get()
-    return () if descriptor is None else (descriptor,)
+    lease = _lease.get()
+    return (lease[1],) if lease is not None and lease[0] == os.getpid() else ()
 
 
 def _open(directory: int, name: str, flags: int = 0) -> int:
@@ -105,6 +136,28 @@ def _open(directory: int, name: str, flags: int = 0) -> int:
         with owned_fd(fd):
             return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
     return fd
+
+
+@contextmanager
+def _queue_fd(name: Path | str, parent: int | None = None, flags: int = 0) -> Iterator[int]:
+    """Serialize both edges of descriptor ownership against fork, never a queue wait."""
+    owner = os.getpid()
+
+    def close(fd: int) -> None:
+        # A child unwinding an inherited stack may already have reused fd.
+        if owner == os.getpid():
+            with _fork_lock:
+                _queue_fds.remove(fd)
+                os.close(fd)
+
+    with _fork_lock:
+        if parent is None:
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        else:
+            fd = _open(parent, str(name), flags)
+        _queue_fds.add(fd)
+    with owned_fd(fd, close_fd=close):
+        yield fd
 
 
 def _lock(fd: int) -> bool:
@@ -127,7 +180,7 @@ def _live(directory: int, own: str) -> tuple[list[int], list[int], int]:
         if not marker:
             raise SandboxSetupError("Invalid agent VM capacity directory")
         if name != own:
-            with owned_fd(_open(directory, name)) as other:
+            with _queue_fd(name, directory) as other:
                 if _lock(other):
                     os.unlink(name, dir_fd=directory)
                     continue
@@ -140,14 +193,14 @@ def _live(directory: int, own: str) -> tuple[list[int], list[int], int]:
     return waiting, active, last
 
 
-def _admit(stack: ExitStack, slots: int, deadline: float, check: Callable[[], None] | None) -> int:
+def _admit(stack: ExitStack, slots: int, deadline: float, check: Callable[[], None] | None) -> tuple[int, int]:
     path = _ROOT / f".raptor-vm-capacity-{os.geteuid()}"
     path.mkdir(mode=0o700, exist_ok=True)
-    directory = stack.enter_context(owned_fd(os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)))
+    directory = stack.enter_context(_queue_fd(path))
     info = os.fstat(directory)
     if info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise SandboxSetupError("Unsafe agent VM capacity directory")
-    gate = stack.enter_context(owned_fd(_open(directory, "gate", os.O_CREAT)))
+    gate = stack.enter_context(_queue_fd("gate", directory, os.O_CREAT))
     own = ""
     ticket = lease = 0
     while True:
@@ -162,17 +215,20 @@ def _admit(stack: ExitStack, slots: int, deadline: float, check: Callable[[], No
                         raise SandboxSetupError("Agent VM queue full")
                     ticket = last + 1
                     own = f"w-{ticket}-{slots}"
-                    lease = stack.enter_context(owned_fd(_open(directory, own, os.O_CREAT | os.O_EXCL)))
+                    lease = stack.enter_context(_queue_fd(own, directory, os.O_CREAT | os.O_EXCL))
                     if not _lock(lease):
                         raise SandboxSetupError("Cannot acquire agent VM capacity ticket")
                     waiting.append(ticket)
-                # Respect a stricter limit from an already running caller.
-                if ticket == min(waiting) and len(active) < min([slots, *active]):
-                    if check:
-                        check()
-                    remaining(deadline)
-                    os.rename(own, f"a-{ticket}-{slots}", src_dir_fd=directory, dst_dir_fd=directory)
-                    return lease
+                if ticket == min(waiting):
+                    # Quotas, affinity or the operator ceiling can change
+                    # during contention. Keep active callers' stricter limits.
+                    slots = limit()
+                    if len(active) < min([slots, *active]):
+                        if check:
+                            check()
+                        remaining(deadline)
+                        os.rename(own, f"a-{ticket}-{slots}", src_dir_fd=directory, dst_dir_fd=directory)
+                        return lease, slots
             finally:
                 fcntl.flock(gate, fcntl.LOCK_UN)
         time.sleep(min(0.05, remaining(deadline)))
@@ -185,12 +241,12 @@ def reserve(deadline: float, check: Callable[[], None] | None = None) -> Iterato
     slots = limit()
     with ExitStack() as stack:
         try:
-            lease = _admit(stack, slots, deadline, check)
+            lease, slots = _admit(stack, slots, deadline, check)
         except TimeoutError:
             raise
         except OSError as exc:
             raise SandboxSetupError("Cannot access the agent VM capacity queue") from exc
-        token = _lease.set(lease)
+        token = _lease.set((os.getpid(), lease))
         try:
             yield Reservation(slots, time.monotonic() - started)
         finally:
