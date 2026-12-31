@@ -132,12 +132,30 @@ def lifetime_probe():
     assert count == len(identity)
 
 
+def snapshot_probe(request):
+    """Independently check all visible fixture names, timestamps and bytes."""
+    import hashlib
+
+    assert Path("/probe-only").is_file() and os.geteuid() == 1000
+    root = Path(request["target"])
+    assert root.is_dir() and not os.access(root, os.W_OK)
+    rows = []
+    for path in sorted(root.iterdir()):
+        assert path.is_file() and not path.is_symlink() and not os.access(path, os.W_OK)
+        data = path.read_bytes()
+        rows.append([path.name, path.stat().st_mtime_ns, len(data), hashlib.sha256(data).hexdigest()])
+    assert hashlib.sha256(json.dumps(rows).encode()).hexdigest() == request["view"]
+    lifetime_probe()
+
+
 def main():
     if "--tools" in sys.argv:
         return dispatch_probe()
     request = json.load(sys.stdin)
     if request == {"workload": "single-use"}:
         return lifetime_probe()
+    if request.get("workload") == "snapshot-view":
+        return snapshot_probe(request)
     if request.get("workload") == "transport":
         return transfer_probe(request)
     target = Path(request["target"])
