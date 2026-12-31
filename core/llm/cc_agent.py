@@ -125,6 +125,13 @@ def _guest_models(
     return replace(config, model=primary or None, fallback_model=fallback or None), env, models
 
 
+def _valid_guest_models(models: list[str] | None) -> bool:
+    """Scope checks shared by static readiness and the dispatcher grant."""
+    return bool(models) and all(
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,255}", name) for name in models
+    )
+
+
 def _cc_child_socket() -> Path:
     """Resolve the dispatcher child plane without contacting it or minting a token."""
     socket_path = os.environ.get("RAPTOR_LLM_SOCKET")
@@ -158,7 +165,7 @@ def _setup_cc_proxy_credentials(
         if (worker.is_symlink() or not worker.is_socket() or worker.stat().st_uid != os.geteuid()
                 or worker.stat().st_nlink != 1):
             raise _CredentialConfigurationError("missing private dispatcher worker socket")
-        if not models or not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,255}", name) for name in models):
+        if not _valid_guest_models(models):
             raise _CredentialConfigurationError("dispatcher-only requires explicit guest model identifiers")
     minted = mint_child_token(
         budget_usd=budget, models=models, ttl_s=timeout_s + 600, label=caller_label,
