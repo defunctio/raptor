@@ -292,7 +292,7 @@ def run_agent_vm(
                     def receive(tag: bytes, data: bytes) -> bool:
                         done = result.receive(tag, data)
                         if trace and tag in (b"1", b"2", b"B"):
-                            trace.output_bytes += len(data)
+                            trace.received(len(data))
                         return done
 
                     boot_deadline = time.monotonic() + _BOOT_TIMEOUT_S

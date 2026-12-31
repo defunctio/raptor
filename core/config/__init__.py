@@ -1474,7 +1474,10 @@ class RaptorConfig:
     @staticmethod
     def vm_policy_env() -> dict[str, str]:
         """Preserve mandatory operator settings, including invalid empty values."""
-        names = ("RAPTOR_CC_VM_TRUSTED_SIGNERS", "RAPTOR_CC_VM_CREDENTIAL_POLICY", "RAPTOR_CC_VM_MAX_GUESTS")
+        names = (
+            "RAPTOR_CC_VM_TRUSTED_SIGNERS", "RAPTOR_CC_VM_CREDENTIAL_POLICY",
+            "RAPTOR_CC_VM_MAX_GUESTS", "RAPTOR_CC_VM_ACTIVITY",
+        )
         return {name: os.environ[name] for name in names if name in os.environ}
 
     @staticmethod

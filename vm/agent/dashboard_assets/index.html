@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#090a11">
+  <meta name="referrer" content="no-referrer">
+  <title>VM activity · RAPTOR</title>
+  <link rel="icon" type="image/svg+xml" href="/mark.svg">
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#jobs">Skip to guests</a>
+  <header>
+    <div class="wrap top">
+      <div class="brand"><img src="/mark.svg" width="39" height="36" alt="">RAPTOR</div>
+      <span class="product">VM activity</span>
+      <span class="scope">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>
+        Local · Read only
+      </span>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="intro" aria-labelledby="title">
+      <div>
+        <h1 id="title">Guest activity</h1>
+        <p>Delegated VMs on this host <span aria-hidden="true">·</span> Last 24 hours</p>
+      </div>
+      <div class="controls">
+        <span id="connection" role="status" data-mode="waiting">Connecting</span>
+        <button type="button" id="pause" disabled>
+          <svg class="pause-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14m8-14v14"/></svg>
+          <svg class="resume-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 4 12 8-12 8z"/></svg>
+          <span id="pause-label">Pause</span>
+        </button>
+        <button type="button" id="refresh" aria-label="Refresh activity" title="Refresh activity" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8.3 8.3 0 1 0-1.5 7M20 4v6h-6"/></svg>
+        </button>
+      </div>
+    </section>
+    <div role="status" id="notice" hidden></div>
+
+    <section class="stats" aria-label="Summary of reported guests">
+      <div class="stat">
+        <div class="stat-label">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 7 9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5m-9 5v10"/></svg>
+          Active guests
+        </div>
+        <div class="value" id="active">—</div>
+        <p id="queue-count">Waiting for data</p>
+      </div>
+      <div class="stat">
+        <div class="stat-label">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></svg>
+          Reserved
+        </div>
+        <div class="value" id="cpus">—</div>
+        <p id="memory">Waiting for data</p>
+      </div>
+      <div class="stat">
+        <div class="stat-label">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18V4m-4 4 4-4 4 4m8-2v14m-4-4 4 4 4-4"/></svg>
+          Transferred
+        </div>
+        <div class="value" id="bytes">—</div>
+        <p id="breakdown">Waiting for data</p>
+      </div>
+      <div class="stat">
+        <div class="stat-label">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 8H6a3 3 0 0 1 0-6h11v6M3 5v13a3 3 0 0 0 3 3h15V8m0 4h-5v5h5"/></svg>
+          Known spend
+        </div>
+        <div class="value" id="total">—</div>
+        <p id="accounting">Waiting for data</p>
+      </div>
+    </section>
+
+    <div class="workspace">
+      <section class="panel jobs" id="jobs" tabindex="-1" aria-labelledby="jobs-heading">
+        <div class="jobs-heading">
+          <h2 id="jobs-heading">Guests</h2>
+          <div class="filters" role="group" aria-label="Filter guests">
+            <button type="button" data-filter="all" aria-pressed="true">All</button>
+            <button type="button" data-filter="active" aria-pressed="false">Active</button>
+            <button type="button" data-filter="queued" aria-pressed="false">Queued</button>
+            <button type="button" data-filter="stopped" aria-pressed="false">Stopped</button>
+            <button type="button" data-filter="attention" aria-pressed="false">Attention</button>
+          </div>
+        </div>
+        <div class="columns col-head" aria-hidden="true" id="legend" hidden>
+          <span>Guest</span><span>Phase</span><span>Elapsed</span><span>Requests</span><span>Cost</span>
+        </div>
+        <ul id="list" aria-label="Reported guests"></ul>
+        <div id="empty" class="empty">
+          <svg viewBox="0 0 80 64" aria-hidden="true">
+            <path d="m9 40 31 16 31-16m-62-9 31 16 31-16"/>
+            <path d="m9 22 31-16 31 16-31 16z"/>
+          </svg>
+          <h3 id="empty-title">Waiting for activity</h3>
+          <p id="empty-description">The viewer reads this host’s opt-in activity feed.</p>
+          <code id="enable" hidden>RAPTOR_CC_VM_ACTIVITY=1</code>
+        </div>
+        <div class="table-foot">
+          <span id="count">No data yet</span>
+          <time id="updated"></time>
+        </div>
+      </section>
+      <section class="panel detail" id="detail" tabindex="-1" aria-labelledby="detail-title">
+        <div class="detail-head">
+          <h2 id="detail-title">Guest details</h2>
+          <button id="back" type="button" hidden>Back to list</button>
+        </div>
+        <p id="pick">Select a guest to inspect its lifecycle, transfers and settlement.</p>
+        <div id="selected" hidden>
+          <div class="identity"><strong id="guest"></strong><span class="chip" id="phase"></span></div>
+          <p id="configuration"></p>
+          <div class="section-head"><h3>Lifecycle</h3><strong id="elapsed"></strong></div>
+          <ol id="timeline"></ol>
+          <p class="hint" id="outcome"></p>
+          <h3 class="subheading">Transfers</h3>
+          <dl class="facts">
+            <div><dt>Input</dt><dd id="inbound"></dd></div>
+            <div><dt>Output</dt><dd id="outbound"></dd></div>
+          </dl>
+          <h3 class="subheading">Accounting</h3>
+          <dl class="facts">
+            <div><dt>Requests</dt><dd id="requests"></dd></div>
+            <div><dt>Cost</dt><dd id="cost"></dd></div>
+            <div><dt>Settlement</dt><dd id="settlement"></dd></div>
+          </dl>
+          <p class="hint" id="explanation"></p>
+        </div>
+      </section>
+    </div>
+    <details class="help">
+      <summary>How to read these measurements</summary>
+      <p>Active guests hold a slot during boot, transfer, execution and cleanup. Queued jobs and jobs awaiting settlement do not count toward the displayed allocation. A stale row has lost its writer and is excluded from live allocations.</p>
+      <p>Rates are averages over the input and running phases. Output includes accepted responses and reports. Provider traffic is excluded. The request count comes from the initial dispatcher settlement when available.</p>
+      <p>Each job contributes its highest recorded cost once. A ≥ sign marks a lower bound. A dash means no measurement. Recovery can update an amount after a guest stops. Totals cover the reported jobs in this window, including those hidden by filters.</p>
+    </details>
+  </main>
+</body>
+</html>

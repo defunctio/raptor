@@ -2,7 +2,8 @@
 
 The [offline walkthrough](agent-vm-guide/README.md) illustrates a job from
 launch through teardown. Its examples use synthetic data. For a running
-installation, use the readiness checks below.
+installation, use the readiness checks below and the optional
+[read-only activity viewer](agent-vm-dashboard.md).
 
 Each tool-enabled Claude Code job launched by RAPTOR gets a fresh Linux kernel,
 a private home and a RAM filesystem. The host starts QEMU once, exchanges a
@@ -290,8 +291,9 @@ the redacted subset, also available on a completed delegation as
 job IDs and free text. Neither view includes the original prompts, files,
 responses or tokens. Review sizes and timings before sharing. If retained,
 write only the subset to a private file (mode 0600 in a 0700 directory)
-and delete it when the investigation ends. The host creates no record
-files automatically.
+and delete it when the investigation ends. The host creates no activity
+files by default. The [local VM viewer](agent-vm-dashboard.md) has its
+own opt-in, limited history and separate read-only access.
 
 ## Data and limits
 
