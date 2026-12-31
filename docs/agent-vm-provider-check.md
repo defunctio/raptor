@@ -52,7 +52,14 @@ a mock provider, a host CLI or an earlier run.
 ## Choose one credential mode per run
 
 **Proxy** — Start a private RAPTOR dispatcher for the approved route.
-Use `RAPTOR_CC_CREDENTIAL_MODE=proxy` and its `RAPTOR_LLM_SOCKET`.
+Set `RAPTOR_CC_CREDENTIAL_MODE=proxy`. Run the private test driver inside
+an authenticated worker of that dispatcher. For a new process, use
+`core.llm.dispatcher.spawn_worker` with its default isolated environment
+and wait for the worker to finish. The launcher supplies the worker route.
+Setting `RAPTOR_LLM_SOCKET` alone or passing a socket readiness check
+does not authenticate a worker. Never copy a token or descriptor number
+into a command or worksheet. Leave proxy checks unverified if a worker
+is unavailable.
 Confirm the dispatcher selects the expected Anthropic or Bedrock route.
 Bedrock proxy pins use the Mantle spelling. Verify that only the scoped
 child route reaches the guest and the provider credential and management
