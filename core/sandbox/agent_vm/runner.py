@@ -30,9 +30,13 @@ _SETUP = "See docs/agent-vm.md for guest installation and host requirements."
 _BOOT_TIMEOUT_S = 60.0
 
 
-def _runtime() -> AgentVM:
+def _runtime(*, deadline: float | None = None) -> AgentVM:
     try:
-        return AgentVM.discover()
+        return AgentVM.discover(deadline=deadline)
+    except TimeoutError as exc:
+        if deadline is not None:
+            raise
+        raise SandboxSetupError("Timed out reading the agent VM image", _SETUP) from exc
     except OSError as exc:
         raise SandboxSetupError("Missing or unreadable agent VM image", _SETUP) from exc
     except ValueError as exc:
@@ -177,7 +181,7 @@ def check_guest_boot() -> None:
 
 @_guard_key_launch
 def _probe(deadline: float) -> None:
-    vm = _runtime()
+    vm = _runtime(deadline=deadline)
     wire.remaining(deadline)
     with _boot(vm) as sock:
         _expect(sock, deadline, wire.frame(b"V", wire.VERSION))
@@ -205,8 +209,12 @@ def run_agent_vm(
     batch = current_batch()
     if batch:
         batch.check()
-    vm = _runtime()
     deadline = time.monotonic() + timeout
+    try:
+        vm = _runtime(deadline=deadline)
+        wire.remaining(deadline)
+    except TimeoutError as exc:
+        raise subprocess.TimeoutExpired(cmd, timeout, output=b"", stderr=b"") from exc
     trace = records.current()
     if trace:
         trace.accelerator = vm.accelerator if vm.accelerator in ("kvm", "hvf", "tcg") else "unknown"

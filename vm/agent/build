@@ -38,12 +38,15 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/context"
 revision=$(git rev-parse --verify HEAD)
-git archive --format=tar --output="$tmp/src.tar" "$revision" -- \
+# Root can preserve archive modes on extraction, regardless of the shell
+# umask. Make the committed recipe private without changing external files.
+git -c tar.umask=0077 archive --format=tar --output="$tmp/src.tar" "$revision" -- \
     vm/agent core packages libexec .claude/skills pyproject.toml uv.lock \
     ':(exclude)**/tests/**' ':(exclude)**/fixtures/**' ':(exclude)packages/sca/data/**'
 tar -xf "$tmp/src.tar" -C "$tmp/context"
 python3 -I -S -B "$tmp/context/vm/agent/toolkit.py" stage \
-    "${toolkit:-$tmp/context/vm/agent/toolkit}" "$tmp/context/toolkit" "$platform"
+    "${toolkit:-$tmp/context/vm/agent/toolkit}" "$tmp/context/toolkit" "$platform" \
+    > "$tmp/context/toolkit-packages"
 if [ "$1" = --probe ]; then
     cp "$tmp/context/vm/agent/probe" "$tmp/context/claude"
     wire=PROBE_VERSION

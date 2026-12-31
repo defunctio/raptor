@@ -526,10 +526,12 @@
     "core/sandbox/tests/pipe_host.py": "b11e01696e4167a02dfe78f1b036da61af62f9614f3e71f8d3f07c2c5aff74fe",
     "core/sandbox/tests/socket_server.py": "ea1f08384fd16cb00f2a05002b4e5a0899ed867359cf10470ee7df20875130d6",
     "core/sandbox/tests/test_agent_vm.py": "a88ec7d7cb03f0fce25bc3a616167a830e7a361d13340aef07e707c9d0b973b5",
-    "core/sandbox/tests/test_agent_vm_native.py": "30c638d6fe97582ece6725c69d1384241b56661613b35692a36b8e9fb45c72e7",
-    "core/sandbox/tests/test_agent_vm_policy.py": "4be7f7cd24e817db40ce252adc8f2416bcfb16015fe3787769bdaea63434e1a1",
-    "core/sandbox/tests/test_agent_vm_settlement.py": "723df571e7efeebc36a13d35e8dd705c994ed1dc24989b8a47ec5be5eb0bae33",
-    "core/sandbox/tests/test_agent_vm_trust.py": "9d6bf1af6ee9c3b281c09242397bb8641da675902428ec55cf9b02f7e3ad39b5",
+    "core/sandbox/tests/test_agent_vm_capacity.py": "e620e74604719f6531076e8798ecfcf750de1e5755f8a1f8f6eaf130f0ab6b52",
+    "core/sandbox/tests/test_agent_vm_native.py": "6a5937becf0711a14dbf3c9159e1fa650d6c392c2ec1aae0828b622f3d378d7b",
+    "core/sandbox/tests/test_agent_vm_policy.py": "ea46059dc627039f353a0af74aaf90394cb555d69cb7d4e291f4e19dd76a576b",
+    "core/sandbox/tests/test_agent_vm_settlement.py": "82822bd8ce5f501e9e7af5994b92bac09c6e44510dfaa6561a76b605aad76292",
+    "core/sandbox/tests/test_agent_vm_toolkit.py": "85c81b53c688474d2d1ab1e10e58feb8290653e30227ef9f6c00e80d57cc9179",
+    "core/sandbox/tests/test_agent_vm_trust.py": "ce73991e76518d10ebed937c6bb86ed0c9a20cf9db5336fca04ba8de194f2ad6",
     "core/sandbox/tests/test_audit_failclosed.py": "da7607dc982a91af3e5d886e116f2bb9383d88342a3d6c2c653e13856f73218e",
     "core/sandbox/tests/test_audit_propagation.py": "15d5f153af9977947299b2dc82d1c28b3e9cba94fe3750be687aa9c37f35eeb8",
     "core/sandbox/tests/test_bare_run_attribution.py": "08692ac249c3e3e459093f4cf77251fabb10b4256b002c9562c809583b7d1b2e",
@@ -24085,6 +24087,14 @@
       "purpose": "Kill an isolated test worker and verify its supervised stand-in releases its lock after forced shutdown."
     },
     {
+      "path": "core/sandbox/tests/test_agent_vm_capacity.py",
+      "scope": "test_supervisor_explicit_exec_copy_keeps_slot_until_exit",
+      "signature": "fb26372a418828aaaa750a93ca2fe25a63ce6ed710b712502a694b12f367f70d",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Hold an explicitly passed capacity lease in an inert interpreter until the parent closes a private pipe."
+    },
+    {
       "path": "core/sandbox/tests/test_agent_vm_native.py",
       "scope": "guest.record",
       "signature": "39ffb004a8fb4fbb662f8d81c2732ec48a5ec38e31a1b170643eeb39417120ef",
@@ -24099,6 +24109,38 @@
       "count": 1,
       "contract": "non-cli-probe",
       "purpose": "Exit a disposable offline worker without finalizers to verify release of the settlement lock and durable recovery of a public job reference."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_toolkit.py",
+      "scope": "test_build_stages_private_recipe_even_when_tar_preserves_permissions",
+      "signature": "40a33c9dca876bc71ea8d61a2c9c33da8e4d8fbaf3e95196d034ce1be7e25930",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Initialize a temporary local Git tree for the archive permissions check."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_toolkit.py",
+      "scope": "test_build_stages_private_recipe_even_when_tar_preserves_permissions",
+      "signature": "d0d1091be45146ce69022b44449f06ff840e5b57b63b786ad33a94215481be41",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Stage only synthetic VM build inputs and committed recipe files in the temporary Git tree."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_toolkit.py",
+      "scope": "test_build_stages_private_recipe_even_when_tar_preserves_permissions",
+      "signature": "4c541b13613233d8cba28effe0e2eeab6b7156b3d08f629bd099e2b378572754",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Test extraction with preserved modes using a local tree and a stub Docker command."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_toolkit.py",
+      "scope": "test_initial_install_uses_pins_and_refuses_downgrades",
+      "signature": "43fb97d603305217463a1b726e4cfc47a7403a2b8b343d0f5946944a09f37eec",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Run the initial installation script against a fake package manager with no network or real package installation."
     },
     {
       "path": "core/sandbox/tests/test_agent_vm_trust.py",

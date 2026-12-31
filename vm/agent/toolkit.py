@@ -106,8 +106,8 @@ def _recipe(data: bytes, arch: str) -> dict:
     }
 
 
-def stage(source: Path, destination: Path, arch: str) -> None:
-    """Copy only selected, verified bytes to a new private Docker context."""
+def stage(source: Path, destination: Path, arch: str) -> dict[str, str]:
+    """Stage verified files and return the selected architecture's package pins."""
     _require(source.is_absolute() and ".." not in source.parts)
     remaining = 128 * MIB
 
@@ -144,6 +144,17 @@ def stage(source: Path, destination: Path, arch: str) -> None:
                         for file, digest in files.items():
                             copy(folder, file, digest, target / file, binary=False)
         (destination / "manifest.json").write_bytes(_canonical(json.loads(manifest)))
+    return recipe["packages"]
+
+
+def _builder_packages(pins: dict[str, str]) -> list[str]:
+    """One argument per line for the initial install, before Python exists."""
+    # Debian's python3-venv depends on the matching python3 version.
+    versions = {"python3-venv": pins["python3"], **pins}
+    required = {"ca-certificates", "cpio", "gzip", "iproute2", "mount"}
+    return sorted(required - versions.keys()) + [
+        f"{name}={version}" for name, version in sorted(versions.items())
+    ]
 
 
 def _debian() -> dict[str, str]:
@@ -155,17 +166,10 @@ def _debian() -> dict[str, str]:
 
 
 def _dependencies(pins: dict[str, str]) -> dict[str, str]:
+    """Verify the installed versions independently before sealing the inventory."""
     packages = _debian()
     if not pins.items() <= packages.items():
-        # Only the builder can install packages. Never pass recipe strings
-        # through a shell or let apt select an unpinned direct dependency.
-        subprocess.run(["/usr/bin/apt-get", "update"], check=True)
-        subprocess.run([
-            "/usr/bin/apt-get", "install", "-y", "--no-remove", "--no-install-recommends",
-            *(f"{name}={version}" for name, version in sorted(pins.items())),
-        ], check=True)
-        packages = _debian()
-        _require(pins.items() <= packages.items())
+        raise ValueError("Installed packages do not match the VM toolkit pins")
     return packages
 
 
@@ -221,7 +225,8 @@ def main() -> int:
         if options.command == "example":
             example(options.destination)
         else:
-            stage(options.source, options.destination, PLATFORMS[options.platform])
+            pins = stage(options.source, options.destination, PLATFORMS[options.platform])
+            print(*_builder_packages(pins), sep="\n")
     except (OSError, ValueError, RecursionError):
         print("Check the VM toolkit schema, pins, architecture and file permissions.", file=sys.stderr)
         return 2
