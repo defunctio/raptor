@@ -130,6 +130,43 @@ host-selected port directly or access the operator's CLI login files. A
 virtio serial channel carries framed input, output and connections to one
 host-selected Unix socket. The VM's loopback listener is private to that job.
 
+### Require the dispatcher
+
+Set `RAPTOR_CC_VM_CREDENTIAL_POLICY=dispatcher-only` in the operator's
+trusted launch environment to cover skills, reviews and build advice.
+The setting overrides `RAPTOR_CC_CREDENTIAL_MODE=env` and survives reduced
+worker environments. Protect the parent process and its configuration.
+The policy covers delegated VM credentials. To keep provider credentials
+out of host workers as well, see `RAPTOR_LLM_WORKER_KEYLESS`.
+
+1. Upgrade the dispatcher and its workers together. Use an Anthropic API
+   or Bedrock route supported by the dispatcher. Start RAPTOR with the
+   dispatcher available and select an explicit primary model using the
+   call configuration, `RAPTOR_CC_MODEL` or `ANTHROPIC_MODEL`.
+2. Set the policy and restart the launching process. Use the
+   [readiness check](#check-readiness) inside the same operator environment.
+   Confirm `credential_policy` is `dispatcher-only` and `credential_route`
+   is `proxy`. If only the job specifies a model, the static check may
+   report an unverified choice. The doctor never mints a token.
+3. A job requires both private dispatcher sockets, a worker capable of
+   minting a child token and a receipt confirming the model list, budget,
+   request limit and expiry. Missing restrictions, a missing route or an
+   older dispatcher without model confirmation block execution. Upgrade or
+   repair the dispatcher before retrying.
+
+The guest receives a short-lived child bearer, the approved model selection,
+literal flags and fixed loopback endpoints. It receives no worker token,
+provider key, cloud session or management socket. The dispatcher still
+enforces its own model normalization and budget accounting.
+
+### Standalone compatibility
+
+Leaving the policy unset or explicitly choosing `allow-standalone` retains
+the existing route selection below. Use this only where the operator
+accepts that selected provider credentials may enter a guest. An empty or
+unknown policy value blocks a launch. Changing the route on a single job
+cannot relax a mandatory policy.
+
 - With a configured RAPTOR dispatcher, the default is
   `RAPTOR_CC_CREDENTIAL_MODE=proxy`. The child receives a short-lived,
   budgeted token and can reach only the dispatcher child socket. Provider
@@ -174,6 +211,21 @@ Both modes can send prompt and source data to the approved provider.
 VM isolation cannot prevent prompt injection, disclosure to that provider
 or malicious content in results. Review the selected inputs and treat
 all returned text and reports as untrusted.
+
+### Check the enforced mode offline
+
+Use an isolated checkout and a fresh [probe image](#trusted-native-acceptance).
+The tests create a local dispatcher with no provider keys, issue and revoke
+a scoped grant, and check the credential environment inside a new guest for
+each of the three launch paths. They send no model requests.
+
+```sh
+AGENT_VM_TEST_IMAGE="$probe" .venv/bin/python -I -B -m pytest -p no:cacheprovider \
+  -m integration core/sandbox/tests/test_agent_vm_policy.py
+```
+
+Point `probe` at a private directory built with `vm/agent/build --probe`.
+Use `AGENT_VM_TEST_ACCEL=tcg` only for a separate emulation check.
 
 ## Data and limits
 

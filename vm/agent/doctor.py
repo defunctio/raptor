@@ -17,7 +17,7 @@ from core.config.agent_vm import AgentVM
 from core.llm import cc_agent
 from core.llm.cc_adapter import cc_transport_disabled
 from core.llm.litellm_migration import migration_required
-from core.sandbox.agent_vm import protocol, runner
+from core.sandbox.agent_vm import credentials, protocol, runner
 from core.sandbox.errors import SandboxSetupError
 from core.security.credential_env import ANTHROPIC_FIRST_PARTY_AUTH_VARS
 
@@ -40,8 +40,17 @@ def _credential_route() -> tuple[str, str]:
             child = cc_agent._cc_child_socket()
             runner.check_child_socket(child)
             worker = child.with_name("llm.sock")
-            if (worker.is_symlink() or not worker.is_socket() or worker.stat().st_uid != os.geteuid()):
+            if (worker.is_symlink() or not worker.is_socket() or worker.stat().st_uid != os.geteuid()
+                    or worker.stat().st_nlink != 1):
                 return "proxy", "blocked"
+            if credentials.required():
+                # Skip the unrelated effort factory, which logs invalid input.
+                config = cc_agent.CCDispatchConfig(claude_bin=cc_agent.GUEST_AGENT, effort=None)
+                _, _, models = cc_agent._guest_models(config, proxy=True)
+                if not models:
+                    return "proxy", "unverified"
+                if not cc_agent._valid_guest_models(models):
+                    return "proxy", "blocked"
         except ERRORS:
             return "proxy", "blocked"
         return "proxy", "passed"
@@ -123,9 +132,16 @@ def diagnose(*, probe: bool = False) -> dict:
         checks["migration"] = "blocked"
     if checks["migration"] == "blocked":
         hints.append("Resolve the legacy provider configuration using docs/llm.md.")
+    try:
+        policy = "dispatcher-only" if credentials.required() else "allow-standalone"
+    except SandboxSetupError:
+        policy = "invalid"
+        hints.append("Choose dispatcher-only or allow-standalone for RAPTOR_CC_VM_CREDENTIAL_POLICY.")
     route, checks["credentials"] = _credential_route()
     if checks["credentials"] == "blocked":
-        hints.append("Check the credential mode, supported provider and both private dispatcher sockets.")
+        hints.append("Check the credential mode, provider, private dispatcher sockets and guest model identifiers.")
+    elif checks["credentials"] == "unverified" and policy == "dispatcher-only":
+        hints.append("Set an explicit primary model for every delegated job. Token minting is checked at launch.")
     elif checks["credentials"] == "unverified":
         if route == "standalone" and os.environ.get("CLAUDE_CODE_USE_BEDROCK"):
             hints.append("Check the optional botocore installation and Bedrock credential resolution at launch.")
@@ -159,7 +175,7 @@ def diagnose(*, probe: bool = False) -> dict:
         status = "unverified"
     return {
         "schema": 1, "status": status, "architecture": arch, "accelerator": accelerator,
-        "credential_route": route, "checks": checks, "boot": boot, "remediation": hints,
+        "credential_policy": policy, "credential_route": route, "checks": checks, "boot": boot, "remediation": hints,
     }
 
 
@@ -174,6 +190,7 @@ def main() -> int:
     else:
         print("Agent VM", report["status"].replace("_", " "))
         print("  Host", report["architecture"] or "unsupported", report["accelerator"] or "")
+        print("  Credential policy", report["credential_policy"])
         print("  Credential route", report["credential_route"])
         for check, value in report["checks"].items():
             print(f"  {check:14} {value}")

@@ -45,11 +45,20 @@ def dispatch_probe():
     assert os.geteuid() == 1000 and not os.getgroups()
     assert [name for _, name in socket.if_nameindex()] == ["lo"]
     assert not any(name in os.environ for name in (
-        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "RAPTOR_LLM_SOCKET", "RAPTOR_LLM_TOKEN_FD",
+        "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_OAUTH_TOKEN",
+        "RAPTOR_LLM_SOCKET", "RAPTOR_LLM_TOKEN_FD", "RAPTOR_CC_VM_CREDENTIAL_POLICY",
     ))
+    assert not any(name.startswith("AWS_") for name in os.environ)
     prompt = sys.stdin.read().strip()
     assert "--strict-mcp-config" in sys.argv and prompt
-    assert sys.argv[sys.argv.index("--model") + 1] == os.environ["ANTHROPIC_MODEL"] == "vm-probe"
+    model = os.environ["ANTHROPIC_MODEL"]
+    assert sys.argv[sys.argv.index("--model") + 1] == model
+    if model == "vm-policy-probe":
+        assert len(os.environ["ANTHROPIC_AUTH_TOKEN"]) == 43
+        assert os.environ["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:61781/anthropic"
+        assert not any("private-fixture" in value for value in os.environ.values())
+    else:
+        assert model == "vm-probe" and "ANTHROPIC_AUTH_TOKEN" not in os.environ
     grants = [Path(sys.argv[i+1]) for i, arg in enumerate(sys.argv) if arg == "--add-dir"]
     source, = [p / "source.txt" for p in grants if (p / "source.txt").is_file()]
     assert source.read_text() == "source 🦖" and not os.access(source, os.W_OK)

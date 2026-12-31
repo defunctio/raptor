@@ -728,7 +728,7 @@ def mint_child_token(
     """Mint a scoped child token via the dispatcher's UDS plane.
 
     Returns ``{"token", "token_id", "expires_at", "budget_usd",
-    "request_budget"}``. The ``token`` value is the child's bearer
+    "request_budget", "models"}``. The ``token`` value is the child's bearer
     credential — hand it ONLY to the spawned child's env, never log it
     (``token_id`` is the loggable correlation id).
     """

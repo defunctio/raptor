@@ -81,7 +81,7 @@ def spawn_worker(
         from core.config import RaptorConfig
         base_env = dict(env)
         # A caller's reduced worker environment must not drop a required
-        # VM trust root or redirect it to a project-selected signer.
+        # VM trust root or loosen the operator's credential policy.
         base_env.update(RaptorConfig.vm_policy_env())
     else:
         from core.config import RaptorConfig
