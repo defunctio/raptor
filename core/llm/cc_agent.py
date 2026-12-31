@@ -77,6 +77,7 @@ class _CredentialConfigurationError(RuntimeError):
 class AgentSpend:
     """One dispatch's host ledger, available even if the VM times out."""
 
+    _report_floor: float = field(default=0.0, init=False, repr=False)
     dispatcher_usd: float = 0.0
     settlement: str | None = None
     job: str | None = None
@@ -84,15 +85,16 @@ class AgentSpend:
     def reconcile(self, reported_usd: float = 0.0) -> float:
         from core.llm.dispatcher.client import reconcile_child_spend
 
-        try:
-            amount = reconcile_child_spend(self.dispatcher_usd, reported_usd)
-        except OverflowError:
-            # Unrepresentable CLI metadata must not erase a real booking.
-            return self.dispatcher_usd
-        if self.job and amount > self.dispatcher_usd:
+        # Keep the highest sanitized report through a local write failure.
+        # A retry with no new output must not acknowledge a lower amount.
+        self._report_floor = reconcile_child_spend(self._report_floor, reported_usd)
+        amount = reconcile_child_spend(self.dispatcher_usd, self._report_floor)
+        if self.job:
             try:
-                vm_settlement.reported(self.job, amount)
+                recorded, self.settlement = vm_settlement.reported(self.job, self._report_floor)
+                amount = max(amount, recorded)
             except (OSError, ValueError, RuntimeError):
+                self.settlement = "unavailable"
                 logger.warning("Could not retain the VM report floor for recovery")
         return amount
 
@@ -352,7 +354,9 @@ def run_cc_agent(
             # Only the dispatcher's public correlation ID may go to disk.
             # Older integrations can return opaque IDs with no public format.
             if creds is not None and (mandatory or re.fullmatch("[0-9a-f]{16}", creds.token_id)):
-                booking = recovery.enter_context(vm_settlement.begin(creds.token_id, creds.child_socket))
+                booking = recovery.enter_context(vm_settlement.begin(
+                    creds.token_id, creds.child_socket, expect_report=ledger is not None,
+                ))
                 creds = replace(creds, job=booking.handle)
                 if ledger is not None:
                     ledger.job = booking.handle
