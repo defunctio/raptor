@@ -40,14 +40,18 @@ def _credential_route() -> tuple[str, str]:
             child = cc_agent._cc_child_socket()
             runner.check_child_socket(child)
             worker = child.with_name("llm.sock")
-            if (worker.is_symlink() or not worker.is_socket() or worker.stat().st_uid != os.geteuid()):
+            if (worker.is_symlink() or not worker.is_socket() or worker.stat().st_uid != os.geteuid()
+                    or worker.stat().st_nlink != 1):
                 return "proxy", "blocked"
+            if credentials.required():
+                config = cc_agent.CCDispatchConfig(claude_bin=cc_agent.GUEST_AGENT)
+                _, _, models = cc_agent._guest_models(config, proxy=True)
+                if not models:
+                    return "proxy", "unverified"
+                if not cc_agent._valid_guest_models(models):
+                    return "proxy", "blocked"
         except ERRORS:
             return "proxy", "blocked"
-        if credentials.required() and not any(
-            os.environ.get(name, "").strip() for name in ("RAPTOR_CC_MODEL", "ANTHROPIC_MODEL")
-        ):
-            return "proxy", "unverified"
         return "proxy", "passed"
 
     # The actual launcher can obtain short-lived cloud credentials. Do
@@ -134,7 +138,7 @@ def diagnose(*, probe: bool = False) -> dict:
         hints.append("Choose dispatcher-only or allow-standalone for RAPTOR_CC_VM_CREDENTIAL_POLICY.")
     route, checks["credentials"] = _credential_route()
     if checks["credentials"] == "blocked":
-        hints.append("Check the credential mode, supported provider and both private dispatcher sockets.")
+        hints.append("Check the credential mode, provider, private dispatcher sockets and guest model identifiers.")
     elif checks["credentials"] == "unverified" and policy == "dispatcher-only":
         hints.append("Set an explicit primary model for every delegated job. Token minting is checked at launch.")
     elif checks["credentials"] == "unverified":
