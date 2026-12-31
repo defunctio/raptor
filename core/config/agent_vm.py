@@ -15,6 +15,23 @@ from pathlib import Path
 
 from core.config import agent_vm_trust
 
+BACKEND = "RAPTOR_CC_VM_BACKEND"
+
+
+def requested_backend() -> str:
+    """Return a fixed public label. Only an absent setting gets the default."""
+    choice = os.environ.get(BACKEND, "qemu")
+    return choice if choice in ("qemu", "firecracker") else "invalid"
+
+
+def check_backend() -> None:
+    """Admission never chooses a replacement for an explicit request."""
+    backend = requested_backend()
+    if backend == "firecracker":
+        raise ValueError("Firecracker supports prerequisite checks only. VM dispatch is blocked.")
+    if backend != "qemu":
+        raise ValueError("Unsupported RAPTOR_CC_VM_BACKEND. VM dispatch is blocked.")
+
 
 def _check_parents(path: Path, *, hypervisor: bool = False) -> None:
     """Prevent substitution between admission and QEMU opening its files."""
@@ -167,6 +184,7 @@ class AgentVM:
 
     @classmethod
     def discover(cls) -> AgentVM:
+        check_backend()
         qemu, machine, accelerator = cls.host_hypervisor()
         kernel, initrd = cls.image_files()
         revision = cls.image_revision(kernel.parent, machine)

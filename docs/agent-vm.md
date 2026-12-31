@@ -83,6 +83,11 @@ the host from the agent. The image and hypervisor remain trusted components.
 
 ## Check readiness
 
+The default backend is local QEMU. The [Firecracker prerequisite
+check](agent-vm-firecracker.md) is read-only. Selecting it blocks jobs
+and boot probes. Unknown and empty `RAPTOR_CC_VM_BACKEND` values also
+block dispatch.
+
 From the trusted checkout, run the doctor in the same operator environment
 as the intended job. It accepts no target. The default check inspects the
 native platform, QEMU executable and advertised accelerators, KVM or HVF
@@ -272,7 +277,8 @@ host record. It lives only in the caller's memory. Drop the reference
 after use. A killed caller may leave no record. Dispatcher recovery has
 its own private journal and retention rules.
 
-The record identifies the runtime contract, wire protocol, accelerator,
+Before runtime discovery, the private record leaves the runtime and
+protocol unset. After discovery it identifies the runtime contract, wire protocol, accelerator,
 credential policy, slot limit, declared image revision and, for a verified
 release, the SHA-256 of the signed manifest covering the image and tools.
 The revision alone is an unsigned claim. An absent revision means the

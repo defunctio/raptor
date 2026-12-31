@@ -13,7 +13,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from core.config import agent_vm_trust
-from core.config.agent_vm import AgentVM
+from core.config.agent_vm import AgentVM, requested_backend
 from core.llm import cc_agent
 from core.llm.cc_adapter import cc_transport_disabled
 from core.llm.litellm_migration import migration_required
@@ -63,6 +63,9 @@ def _credential_route() -> tuple[str, str]:
 
 def diagnose(*, probe: bool = False) -> dict:
     """Return fixed labels and hints only, even when a check raises with private details."""
+    backend = requested_backend()
+    if backend != "qemu":
+        return _blocked_backend(backend, probe)
     checks: dict[str, str] = {}
     hints = []
     arch = machine = accelerator = None
@@ -174,22 +177,42 @@ def diagnose(*, probe: bool = False) -> dict:
     elif "unverified" in checks.values():
         status = "unverified"
     return {
-        "schema": 1, "status": status, "architecture": arch, "accelerator": accelerator,
+        "schema": 1, "status": status, "backend": backend, "architecture": arch, "accelerator": accelerator,
         "vm_slot_limit": slots,
         "credential_policy": policy, "credential_route": route, "checks": checks, "boot": boot, "remediation": hints,
     }
 
 
-def main() -> int:
+def _blocked_backend(backend: str, probe: bool) -> dict:
+    """Skip all QEMU, image and credential checks for a different backend."""
+    arch = None
+    checks = {"backend": "blocked"}
+    hints = ["Unknown RAPTOR_CC_VM_BACKEND. Check the operator setting."]
+    if backend == "firecracker":
+        from vm.agent.firecracker_check import prerequisites
+
+        arch, checks, hints = prerequisites()
+        checks["backend"] = "blocked"
+        hints.insert(0, "Firecracker execution is unavailable. Static results cannot authorize a boot.")
+    return {
+        "schema": 1, "status": "blocked", "backend": backend, "architecture": arch,
+        "accelerator": None, "vm_slot_limit": 0, "credential_policy": "skipped",
+        "credential_route": "skipped", "checks": checks,
+        "boot": "blocked" if probe else "not_requested", "remediation": hints,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", action="store_true", help="boot, read the greeting and stop without sending data")
     parser.add_argument("--json", action="store_true", help="print a machine-readable summary")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     report = diagnose(probe=args.probe)
     if args.json:
         print(json.dumps(report, sort_keys=True))
     else:
         print("Agent VM", report["status"].replace("_", " "))
+        print("  Backend", report["backend"])
         print("  Host", report["architecture"] or "unsupported", report["accelerator"] or "")
         print("  Credential policy", report["credential_policy"])
         print("  Credential route", report["credential_route"])

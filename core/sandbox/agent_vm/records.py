@@ -30,6 +30,7 @@ class Trace:
         self.cleanup = "not_started"
         self.settlement = "not_started"
         self.accelerator = "unknown"
+        self.runtime: str | None = None
         self.policy = "unknown"
         self.revision: str | None = None
         self.manifest: str | None = None
@@ -76,7 +77,8 @@ class Trace:
         if self.feed:
             self.feed.update(self, final=record)
         return {
-            **record, "runtime": "qemu-one-shot-v1", "protocol": protocol.VERSION.decode("ascii"),
+            **record, "runtime": self.runtime,
+            "protocol": protocol.VERSION.decode("ascii") if self.runtime is not None else None,
             "image_revision": self.revision, "signed_manifest_sha256": self.manifest,
             "input_sha256": self.inputs.hexdigest() if self.transferred else None,
         }
