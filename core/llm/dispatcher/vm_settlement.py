@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import stat
@@ -18,6 +19,7 @@ from core.llm.budget_errors import LLMBudgetExceededError
 from core.llm.cost import INCOMPLETE_SETTLEMENTS, sanitize_cost
 
 STATES = (*INCOMPLETE_SETTLEMENTS, "settled")
+logger = logging.getLogger(__name__)
 
 
 def _check(ok: bool) -> None:
@@ -80,8 +82,8 @@ def _handle(token_id: str, endpoint: str) -> str:
 def _locked(handle: str, *, wait: bool = True, create: bool = False) -> Iterator[Path]:
     _check(re.fullmatch("[0-9a-f]{32}", handle) is not None)
     directory = _directory()
-    # A separate inode stays locked across atomic replacements. The kernel
-    # releases ownership on worker death. No PID probing or lease expiry.
+    # A separate inode stays locked across atomic replacements. A fork can
+    # retain the lock until the last copy of the descriptor closes.
     flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
     fd = os.open(directory / (handle + ".lock"), flags | os.O_CREAT if create else flags, 0o600)
     try:
@@ -169,13 +171,14 @@ class Booking:
     def handle(self) -> str:
         return self.path.stem
 
-    def finish(self, amount: float, status: str, *, setup_refused: bool = False) -> None:
+    def finish(self, amount: float, status: str, *, setup_refused: bool = False) -> str:
         _check(status in STATES and _amount(amount))
         data = _read(self.path)
         data.update(initial_usd=amount, dispatcher_usd=amount, initial_status=status, dispatcher_status=status)
         if setup_refused:
             data["report_pending"] = False
         _write(self.path, data)
+        return _status(data)
 
 
 @contextmanager
@@ -194,14 +197,32 @@ def begin(token_id: str, child: Path, *, expect_report: bool = False) -> Iterato
 
 
 def reported(handle: str, amount: float) -> tuple[float, str]:
-    """Atomically retain the CLI floor and acknowledge report processing."""
+    """Return the best observed total even if the report needs a retry."""
     _check(_amount(amount))
-    with _locked(handle) as path:
-        data = _read(path)
-        if data["report_pending"] or amount > data["reported_usd"]:
-            data.update(reported_usd=max(amount, data["reported_usd"]), report_pending=False)
-            _write(path, data)
-        return max(data["reported_usd"], data["dispatcher_usd"]), _status(data)
+    try:
+        with _locked(handle, wait=False) as path:
+            data = _read(path)
+            total = max(amount, data["reported_usd"], data["dispatcher_usd"])
+            if data["report_pending"] or amount > data["reported_usd"]:
+                # A rename may be visible even after directory fsync fails.
+                # Commit the floor first, including on an unchanged retry.
+                data.update(reported_usd=max(amount, data["reported_usd"]), report_pending=True)
+                try:
+                    _write(path, data)
+                    data["report_pending"] = False
+                    _write(path, data)
+                except LLMBudgetExceededError:
+                    raise
+                except (OSError, ValueError, RuntimeError):
+                    logger.warning("Could not retain the VM report floor for recovery")
+                    return total, "unavailable"
+            return total, _status(data)
+    except BlockingIOError:
+        # A recovery or an inherited lock can outlive the caller. Read the
+        # last atomic snapshot without trying to acknowledge or update it.
+        data = _read(_directory() / (handle + ".json"))
+        logger.warning("VM settlement record busy, report needs a retry")
+        return max(amount, data["reported_usd"], data["dispatcher_usd"]), "unavailable"
 
 
 def history() -> Iterator[dict]:

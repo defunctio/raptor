@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -88,6 +89,69 @@ def test_report_write_failure_never_certifies_a_lower_dispatcher_total(route, ca
     assert not final["report_pending"] and not final["cost_is_lower_bound"]
     assert final["increase_usd"] == 0 and final["reconciled_usd"] == 0.40
     route.spend.assert_not_called()
+
+
+def test_recovered_total_survives_failed_save_and_later_failed_read(route):
+    from core.llm.cc_agent import AgentSpend
+
+    with journal.begin(PUBLIC_ID, route.child, expect_report=True) as booking:
+        booking.finish(0.10, "pending")
+    ledger = AgentSpend(0.10, "pending", booking.handle)
+    assert journal.recover(booking.handle)["dispatcher_usd"] == 0.75
+    with patch.object(journal, "_write", side_effect=OSError):
+        assert ledger.reconcile(0.25) == 0.75
+    prior, = journal.history()
+    assert prior["report_pending"] and ledger.settlement == "unavailable"
+    assert ledger.reconcile() == 0.75 and ledger.settlement == "settled"
+    with patch.object(journal, "_read", side_effect=OSError):
+        assert ledger.reconcile() == 0.75 and ledger.settlement == "unavailable"
+    assert ledger.reconcile() == 0.75 and ledger.settlement == "settled"
+    final, = journal.history()
+    assert final["reported_usd"] == 0.25 and final["dispatcher_usd"] == 0.75
+
+
+def test_visible_but_unsynced_report_stays_pending_on_retry(route):
+    from core.llm.cc_agent import AgentSpend
+
+    with journal.begin(PUBLIC_ID, route.child, expect_report=True) as booking:
+        assert booking.finish(0.10, "settled") == "unavailable"
+    ledger = AgentSpend(0.10, "unavailable", booking.handle)
+    fsync = os.fsync
+
+    def fail_directory_sync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("directory sync failed")
+        fsync(fd)
+
+    with patch.object(os, "fsync", side_effect=fail_directory_sync):
+        for amount in (0.40, 0.0):
+            assert ledger.reconcile(amount) == 0.40 and ledger.settlement == "unavailable"
+            prior = journal.recover(booking.handle)
+            assert prior["reported_usd"] == 0.40 and prior["report_pending"]
+            assert prior["cost_is_lower_bound"] and prior["status"] == "unavailable"
+    assert ledger.reconcile() == 0.40 and ledger.settlement == "settled"
+    final, = journal.history()
+    assert not final["report_pending"] and final["reconciled_usd"] == 0.40
+    route.spend.assert_not_called()
+
+
+def test_busy_report_uses_committed_total_without_waiting_and_can_retry(route):
+    from core.llm.cc_agent import AgentSpend
+
+    with journal.begin(PUBLIC_ID, route.child, expect_report=True) as booking:
+        booking.finish(0.10, "pending")
+    ledger = AgentSpend(0.10, "pending", booking.handle)
+    assert journal.recover(booking.handle)["dispatcher_usd"] == 0.75
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # Hold the lock past dispatch, as a fork with an inherited descriptor can.
+        with journal._locked(booking.handle, wait=False):
+            assert pool.submit(ledger.reconcile, 0.25).result(timeout=5) == 0.75
+            prior, = journal.history()
+            assert prior["report_pending"] and prior["reported_usd"] == 0.0
+            assert ledger.settlement == "unavailable"
+    assert ledger.reconcile() == 0.75 and ledger.settlement == "settled"
+    final, = journal.history()
+    assert final["reported_usd"] == 0.25 and not final["report_pending"]
 
 
 @pytest.mark.parametrize("reported", [0.0, 0.25, 0.75, 0.90])
@@ -280,6 +344,26 @@ def test_dispatch_registers_before_launch_and_recovers_with_the_real_local_dispa
         assert len(captured) == 1
         for path in journal._directory().iterdir():
             assert captured[0] not in path.read_text()
+
+
+@pytest.mark.parametrize("capture", [True, False])
+def test_only_json_dispatch_with_a_ledger_requires_report_acknowledgment(tmp_path, capture):
+    from core.llm import cc_agent as agent
+
+    ledger = agent.AgentSpend()
+    with _operator(tmp_path), patch("core.sandbox.run_agent_vm"):
+        agent.run_cc_agent(
+            agent.CCDispatchConfig(claude_bin=agent.GUEST_AGENT, capture_json_envelope=capture),
+            target=tmp_path / "target", caller_label="fixture", prompt="sample",
+            recheck=lambda: False, ledger=ledger,
+        )
+        prior, = journal.history()
+        assert prior["initial_status"] == "settled" and prior["report_pending"] is capture
+        assert ledger.settlement == prior["status"] == ("unavailable" if capture else "settled")
+        if capture:
+            assert ledger.reconcile() == 0.0 and ledger.settlement == "settled"
+        final, = journal.history()
+        assert not final["report_pending"] and not final["cost_is_lower_bound"]
 
 
 def test_refused_setup_needs_dispatcher_recovery_but_has_no_cli_report(tmp_path):
