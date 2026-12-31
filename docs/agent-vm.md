@@ -12,6 +12,11 @@ An isolated host supervisor owns QEMU and waits for it to exit. Closing
 the worker's lifetime pipe stops QEMU on completion, interruption, failure
 or timeout. The supervisor runs outside the worker's process group and
 also checks its parent, so killing the worker or its group stops the VM.
+On Linux the unprivileged machine process also requests a kernel parent-death
+signal before exec. Launch fails if the request fails or if the supervisor
+has already gone away. Use a standard system QEMU without file capabilities,
+privilege transitions or daemonization. A supervisor failure still invalidates
+the job. This additional teardown guarantee has no verified macOS equivalent.
 Interrupting a review batch cancels queued reviews, closes that batch's
 active VM channels and collects usage from started jobs before returning.
 This also applies while the caller waits for concurrent review stages.
@@ -365,6 +370,8 @@ own opt-in, limited history and separate read-only access.
 
 For generated input transfer, startup and concurrent stream measurements,
 see [the offline transport benchmark](agent-vm-benchmark.md).
+The [single-use boot experiment](agent-vm-prewarm.md) separately checks
+idle cost, invalidation and scratch isolation. Delegated jobs still start cold.
 
 The probe uses a synthetic CLI. For a separately approved production
 check, see the [manual provider checklist](agent-vm-provider-check.md).

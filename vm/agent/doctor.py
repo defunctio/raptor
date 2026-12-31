@@ -85,7 +85,9 @@ def diagnose(*, probe: bool = False) -> dict:
             checks["qemu"] = "passed"
         except ERRORS:
             checks["qemu"] = "blocked"
-            hints.append("Install native system QEMU and check its executable and parent permissions.")
+            hints.append("Install unprivileged system QEMU and check executable and directory permissions.")
+            if sys.platform == "linux":
+                hints.append("Check that QEMU file attributes are readable and no file capabilities are set.")
         try:
             AgentVM.check_accelerator(accelerator)
             if tool:

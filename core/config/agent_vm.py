@@ -102,6 +102,11 @@ class AgentVM:
                 or info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID)
                 or not os.access(qemu, os.X_OK) or not info.st_size):
             raise ValueError("unsafe agent VM hypervisor ownership, permissions or file type")
+        if sys.platform == "linux":
+            from core.sandbox.agent_vm.supervise import unprivileged_binary
+
+            if not unprivileged_binary(str(qemu)):
+                raise ValueError("agent VM requires unprivileged QEMU with readable file attributes")
         return qemu
 
     @classmethod

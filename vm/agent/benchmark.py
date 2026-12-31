@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -109,10 +110,9 @@ def _serve(server: socket.socket, streams: int, stopped: threading.Event) -> lis
 
 
 @contextmanager
-def _observe(machine: AgentVM, stamps: dict[str, float]):
-    """Instrument only this isolated process. Keep production launch and relay intact."""
+def _single_launch(machine: AgentVM, stamps: dict[str, float]):
+    """Require one supervised launch, a clean exit and an empty process group."""
     launched: list[subprocess.Popen] = []
-    boot, expect = runner._boot, runner._expect
 
     def spawn(command, **kwargs):
         _require(command.count("-accel") == 1 and command[command.index("-accel") + 1] == machine.accelerator)
@@ -121,6 +121,23 @@ def _observe(machine: AgentVM, stamps: dict[str, float]):
         proc = subprocess.Popen(command, **kwargs)
         launched.append(proc)
         return proc
+
+    processes = SimpleNamespace(**vars(subprocess))
+    processes.Popen = spawn
+    with patch.object(runner, "subprocess", processes):
+        yield launched
+    _require(len(launched) == 1 and launched[0].returncode == 0)
+    try:
+        os.killpg(launched[0].pid, 0)
+    except ProcessLookupError:
+        return
+    raise ValueError("guest group still active")
+
+
+@contextmanager
+def _observe(machine: AgentVM, stamps: dict[str, float]):
+    """Instrument only this isolated process. Keep production launch and relay intact."""
+    boot, expect = runner._boot, runner._expect
 
     @contextmanager
     def observed_boot(vm):
@@ -143,10 +160,8 @@ def _observe(machine: AgentVM, stamps: dict[str, float]):
                 stamps["terminal"] = clock()
             return done
 
-    processes = SimpleNamespace(**vars(subprocess))
-    processes.Popen = spawn
     with (
-        patch.object(runner, "subprocess", processes),
+        _single_launch(machine, stamps),
         patch.object(runner, "_runtime", return_value=machine),
         patch.object(runner, "_boot", observed_boot),
         patch.object(runner, "_expect", handshake),
@@ -155,12 +170,6 @@ def _observe(machine: AgentVM, stamps: dict[str, float]):
         patch.object(runner, "_BOOT_TIMEOUT_S", 180 if machine.accelerator == "tcg" else runner._BOOT_TIMEOUT_S),
     ):
         yield
-    _require(len(launched) == 1 and launched[0].returncode == 0)
-    try:
-        os.killpg(launched[0].pid, 0)
-    except ProcessLookupError:
-        return
-    raise ValueError("guest group still active")
 
 
 def _cpu() -> tuple[float, float]:
@@ -265,7 +274,10 @@ def _measure(machine: AgentVM, work: Path, repetitions: int) -> dict:
     }
 
 
-def run(commit: str, repetitions: int, emulated: bool, qemu: Path | None) -> dict:
+def _run_probe(
+    commit: str, repetitions: int, emulated: bool, qemu: Path | None,
+    measure: Callable[[AgentVM, Path, int], dict],
+) -> dict:
     summary: dict = {"schema": 1, "mode": "emulated" if emulated else "native"}
     phase = "admission"
     try:
@@ -303,7 +315,7 @@ def run(commit: str, repetitions: int, emulated: bool, qemu: Path | None) -> dic
                 "HOME": str(home), "TMPDIR": str(work), "PATH": os.defpath,
                 "XDG_DATA_HOME": str(home / "data"), "RAPTOR_DIR": str(acceptance.ROOT),
             }, clear=True):
-                metrics = _measure(machine, work, repetitions)
+                metrics = measure(machine, work, repetitions)
             _require(acceptance._trusted(commit))
             return dict(summary, status="passed", accelerator=requested, protocol=declaration["protocol"],
                         integrity="verified", **metrics)
@@ -313,6 +325,10 @@ def run(commit: str, repetitions: int, emulated: bool, qemu: Path | None) -> dic
         # Keep local paths, child output and environment out of saved data.
         status = {"admission": "refused", "prerequisites": "unavailable"}.get(phase, "failed")
         return dict(summary, status=status, phase=phase)
+
+
+def run(commit: str, repetitions: int, emulated: bool, qemu: Path | None) -> dict:
+    return _run_probe(commit, repetitions, emulated, qemu, _measure)
 
 
 def main() -> int:

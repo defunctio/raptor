@@ -45,7 +45,10 @@ def ready(tmp_path, monkeypatch, vm_capacity):
     monkeypatch.setattr(doctor, "migration_required", lambda: None)
     monkeypatch.setattr(config, "_check_parents", lambda *a, **kw: None)
     monkeypatch.setattr(VM, "host_platform", lambda: ("x86_64", "q35", "kvm"))
-    monkeypatch.setattr(VM, "system_qemu", lambda arch: tmp_path / "private-hypervisor")
+    binary = tmp_path / "private-hypervisor"
+    binary.write_bytes(b"fixture")
+    binary.chmod(0o700)
+    patch_module_attribute(monkeypatch, config, "shutil", "which", lambda *a, **kw: str(binary))
     monkeypatch.setattr(VM, "check_accelerator", lambda name: None)
     monkeypatch.setattr(VM, "advertises_accelerator", lambda *args: True)
 
@@ -56,6 +59,25 @@ def ready(tmp_path, monkeypatch, vm_capacity):
                       (runner, "run_agent_vm"), (runner, "_route"), (runner, "snapshot")):
         monkeypatch.setattr(obj, name, forbidden)
     return image
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux parent-death signal")
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_ineligible_qemu_is_blocked_before_accelerator_query_or_boot(ready, monkeypatch, unreadable):
+    from core.sandbox.agent_vm import supervise
+
+    def attrs(binary):
+        if unreadable:
+            raise PermissionError("private-fixture")
+        return ["security.capability"]
+
+    patch_module_attribute(monkeypatch, supervise, "os", "listxattr", attrs)
+    monkeypatch.setattr(VM, "advertises_accelerator", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(runner, "check_guest_boot", Mock(side_effect=AssertionError))
+    report = doctor.diagnose(probe=True)
+    assert report["checks"]["qemu"] == report["boot"] == "blocked"
+    assert "private-fixture" not in json.dumps(report)
+    assert not runner.check_agent_vm_available()
 
 
 def test_static_check_does_not_boot_or_expose_values(ready, monkeypatch, capsys):
