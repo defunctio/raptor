@@ -305,6 +305,7 @@ def test_job_deadline_includes_signed_image_admission(release, monkeypatch, stag
     assert error.value.timeout == 0.25 and error.value.output == b""
 
 
+@pytest.mark.fresh_process
 def test_probe_passes_its_remaining_budget_to_the_verifier(release, monkeypatch):
     def timeout(cmd, **kwargs):
         assert 0 < kwargs["timeout"] <= 3
