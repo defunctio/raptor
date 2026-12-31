@@ -526,13 +526,13 @@
     "core/sandbox/tests/pipe_host.py": "b11e01696e4167a02dfe78f1b036da61af62f9614f3e71f8d3f07c2c5aff74fe",
     "core/sandbox/tests/socket_server.py": "ea1f08384fd16cb00f2a05002b4e5a0899ed867359cf10470ee7df20875130d6",
     "core/sandbox/tests/test_agent_vm.py": "a88ec7d7cb03f0fce25bc3a616167a830e7a361d13340aef07e707c9d0b973b5",
-    "core/sandbox/tests/test_agent_vm_capacity.py": "e620e74604719f6531076e8798ecfcf750de1e5755f8a1f8f6eaf130f0ab6b52",
+    "core/sandbox/tests/test_agent_vm_capacity.py": "bf2ba761654a65e0909b849aec34dcfa5d8fabd6d249dba52fbf88de135a57a4",
     "core/sandbox/tests/test_agent_vm_lifetime.py": "e0f7de57a2c47f89e1e266abcda5a308ddebc8c2a2ed698d7834ff6b20e7cbd7",
     "core/sandbox/tests/test_agent_vm_native.py": "cdb33dc52d241e1a22b9630ef60c2b18da616fdca3ac07c0d236c3aa49aee4fc",
     "core/sandbox/tests/test_agent_vm_policy.py": "35fb71e1ee0ce0f424867b4a5df360201061c432a4ec54d6fc269de68233ebfb",
-    "core/sandbox/tests/test_agent_vm_settlement.py": "99391d459c7c27866db3b6f4a1384085235a7cbf4575a498c36cac8259e7653a",
+    "core/sandbox/tests/test_agent_vm_settlement.py": "4db5eebeac6bf835754df57b0c071945af75065395240160578b412bd519564f",
     "core/sandbox/tests/test_agent_vm_toolkit.py": "85c81b53c688474d2d1ab1e10e58feb8290653e30227ef9f6c00e80d57cc9179",
-    "core/sandbox/tests/test_agent_vm_trust.py": "65330ae65f01604f478e1c0a4a6e7ea6b83d9cddf8c3374482928cf0ab7f552e",
+    "core/sandbox/tests/test_agent_vm_trust.py": "943baddd2453e25971f0be06c9705f7dd55d0357091ce50371754bc031435406",
     "core/sandbox/tests/test_audit_failclosed.py": "da7607dc982a91af3e5d886e116f2bb9383d88342a3d6c2c653e13856f73218e",
     "core/sandbox/tests/test_audit_propagation.py": "15d5f153af9977947299b2dc82d1c28b3e9cba94fe3750be687aa9c37f35eeb8",
     "core/sandbox/tests/test_bare_run_attribution.py": "08692ac249c3e3e459093f4cf77251fabb10b4256b002c9562c809583b7d1b2e",
@@ -24086,6 +24086,14 @@
       "count": 1,
       "contract": "non-cli-probe",
       "purpose": "Kill an isolated test worker and verify its supervised stand-in releases its lock after forced shutdown."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_capacity.py",
+      "scope": "test_capacity_import_during_fork_preparation_does_not_abort_child",
+      "signature": "4ecdc1a45c73288454ecbbc7d16c637a8bbd3e7874d8ec0eba5ea86aa1dfa298",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Load the capacity module during fork preparation in an isolated interpreter and verify two inert children exit normally."
     },
     {
       "path": "core/sandbox/tests/test_agent_vm_capacity.py",
