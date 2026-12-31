@@ -206,6 +206,16 @@ def test_guest_with_denied_connect(guest, hermetic_invalid_dns):
     assert any(e["result"] == "denied_host" for e in proc.sandbox_info["proxy_events"])
 
 
+def probe_settings(root):
+    """Preserve the host ceiling without inheriting provider or CLI settings."""
+    return {
+        **capacity.operator_env(),
+        "HOME": str(root), "PATH": os.defpath, "RAPTOR_CC_MODEL": "vm-probe",
+        "RAPTOR_CC_CREDENTIAL_MODE": "env", "_RAPTOR_TRUSTED": "1",
+        "XDG_DATA_HOME": str(root / "data"),
+    }
+
+
 @pytest.mark.parametrize("route", ["skill", "review", "build"])
 def test_guest_dispatch(guest, tmp_path, monkeypatch, route):
     from core.build.build_detector import BuildDetector
@@ -215,15 +225,7 @@ def test_guest_dispatch(guest, tmp_path, monkeypatch, route):
     source = tmp_path / "target"
     output = tmp_path / "reports"
     output.mkdir()
-    # The full probe contains only the synthetic CLI. Keep local configuration
-    # and provider settings out of these checks, even for direct pytest runs.
-    settings = {
-        **capacity.operator_env(),
-        "HOME": str(tmp_path), "PATH": os.defpath, "RAPTOR_CC_MODEL": "vm-probe",
-        "RAPTOR_CC_CREDENTIAL_MODE": "env", "_RAPTOR_TRUSTED": "1",
-        "XDG_DATA_HOME": str(tmp_path / "data"),
-    }
-    with patch.dict(os.environ, settings, clear=True), isolated_proxy_scope():
+    with patch.dict(os.environ, probe_settings(tmp_path), clear=True), isolated_proxy_scope():
         if route == "skill":
             with (patch.object(skill, "start_lifecycle", return_value=skill.LifecycleStart(output)),
                   patch.object(skill, "_complete_lifecycle") as complete,
