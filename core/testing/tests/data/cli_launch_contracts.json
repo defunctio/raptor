@@ -525,7 +525,7 @@
     "core/sandbox/tests/direct_storage.py": "37b1fd16cd4f5e0b763661e7af285ee30d455123d0979b8bedfd967a3b07cbd5",
     "core/sandbox/tests/pipe_host.py": "b11e01696e4167a02dfe78f1b036da61af62f9614f3e71f8d3f07c2c5aff74fe",
     "core/sandbox/tests/socket_server.py": "ea1f08384fd16cb00f2a05002b4e5a0899ed867359cf10470ee7df20875130d6",
-    "core/sandbox/tests/test_agent_vm.py": "a88ec7d7cb03f0fce25bc3a616167a830e7a361d13340aef07e707c9d0b973b5",
+    "core/sandbox/tests/test_agent_vm.py": "71f6ad361803ea198b1dbad694bed7c394d30e5aebd2fc7e885ff4d5aee6e041",
     "core/sandbox/tests/test_agent_vm_capacity.py": "bf2ba761654a65e0909b849aec34dcfa5d8fabd6d249dba52fbf88de135a57a4",
     "core/sandbox/tests/test_agent_vm_lifetime.py": "e0f7de57a2c47f89e1e266abcda5a308ddebc8c2a2ed698d7834ff6b20e7cbd7",
     "core/sandbox/tests/test_agent_vm_native.py": "cdb33dc52d241e1a22b9630ef60c2b18da616fdca3ac07c0d236c3aa49aee4fc",
