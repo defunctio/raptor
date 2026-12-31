@@ -142,12 +142,16 @@ def run(commit: str, *, emulated: bool, qemu: Path | None = None) -> dict:
         if not native or arch == "unsupported":
             return dict(summary, status="unavailable", reason="unsupported_host")
         sys.path.insert(0, str(ROOT))
+        from core.config.agent_vm import check_backend
         from core.sandbox.agent_vm import capacity
         from core.sandbox.agent_vm.protocol import PROBE_VERSION
         from core.sandbox.errors import SandboxSetupError
 
         try:
+            check_backend()
             capacity.operator_env()
+        except ValueError:
+            return dict(summary, status="refused", reason="backend_blocked")
         except SandboxSetupError:
             return dict(summary, status="refused", reason="invalid_guest_limit")
         summary["protocol"] = PROBE_VERSION.decode("ascii")
@@ -172,6 +176,8 @@ def run(commit: str, *, emulated: bool, qemu: Path | None = None) -> dict:
             if not _trusted(commit) or not (work / "probe/probe-only").is_file():
                 return dict(summary, status="refused", reason="probe_or_checkout_changed")
             phase = "exercise"
+            # The probe subprocess uses a fresh environment.
+            check_backend()
             results = _exercise(work, tool, requested, arch)
             if not _trusted(commit):
                 return dict(summary, status="refused", reason="checkout_changed")

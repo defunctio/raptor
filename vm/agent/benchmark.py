@@ -26,7 +26,7 @@ from unittest.mock import patch
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from core.config.agent_vm import AgentVM
+from core.config.agent_vm import AgentVM, check_backend
 from core.sandbox.agent_vm import capacity
 from core.sandbox.agent_vm import protocol as wire
 from core.sandbox.agent_vm import runner
@@ -283,6 +283,7 @@ def _run_probe(
     try:
         if (not 1 <= repetitions <= 30 or (qemu and not emulated) or not acceptance._trusted(commit)):
             return dict(summary, status="refused")
+        check_backend()
         capacity.operator_env()
         arch, model, native = AgentVM.host_platform()
         requested = "tcg" if emulated else native
@@ -310,6 +311,7 @@ def _run_probe(
             _require(acceptance._trusted(commit))
             machine = AgentVM(tool, image / "vmlinuz", image / "initramfs.cpio.gz", model, requested)
             phase = "measurement"
+            check_backend()
             with patch.dict(os.environ, {
                 **capacity.operator_env(),
                 "HOME": str(home), "TMPDIR": str(work), "PATH": os.defpath,
