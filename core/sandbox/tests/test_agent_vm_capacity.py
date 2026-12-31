@@ -196,6 +196,26 @@ for _ in range(2):
                    cwd=root, env={"HOME": str(tmp_path), "PATH": os.defpath, "RAPTOR_DIR": str(root)})
 
 
+def test_parent_hook_recovers_only_its_own_interrupted_acquire(monkeypatch):
+    lock = type(capacity._fork_lock)()
+
+    def interrupted_acquire():
+        lock.acquire()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(capacity, "_fork_lock", SimpleNamespace(acquire=interrupted_acquire, release=lock.release))
+    with pytest.raises(KeyboardInterrupt):
+        capacity._before_fork()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # A parent hook without a matching before-hook cannot release our lock.
+        pool.submit(capacity._after_fork_parent).result(3)
+        assert not pool.submit(lock.acquire, False).result(3)
+        capacity._after_fork_parent()
+        assert pool.submit(lock.acquire, False).result(3)
+        pool.submit(lock.release).result(3)
+
+
 def test_unrelated_fork_does_not_retain_a_completed_slot(vm_capacity):
     with ExitStack() as children:
         with capacity.reserve(time.monotonic() + 2):
