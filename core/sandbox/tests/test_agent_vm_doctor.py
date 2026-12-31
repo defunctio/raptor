@@ -184,7 +184,8 @@ def test_diagnose_proxy_route_checks_both_sockets_without_connecting(ready, monk
         assert doctor.diagnose()["checks"]["credentials"] == "blocked"
 
 
-def test_dispatcher_model_probe_never_logs_unrelated_settings(ready, monkeypatch, capsys, caplog):
+@pytest.fixture
+def dispatcher_route(ready, monkeypatch):
     with tempfile.TemporaryDirectory(dir="/tmp") as temp, socket.socket(socket.AF_UNIX) as worker, \
             socket.socket(socket.AF_UNIX) as child:
         admin = Path(temp) / "llm.sock"
@@ -192,14 +193,39 @@ def test_dispatcher_model_probe_never_logs_unrelated_settings(ready, monkeypatch
         child.bind(str(admin.with_name("llm-child.sock")))
         monkeypatch.setenv("RAPTOR_LLM_SOCKET", str(admin))
         monkeypatch.setenv(doctor.credentials.POLICY, "dispatcher-only")
-        monkeypatch.setenv("RAPTOR_CC_MODEL", "offline-model")
-        monkeypatch.setenv("RAPTOR_CC_FALLBACK_MODEL", "*")
-        monkeypatch.setenv("RAPTOR_CC_EFFORT", "private-effort-fixture")
-        monkeypatch.setattr(sys, "argv", ["doctor", "--json"])
-        assert doctor.main() == 2
-        out, err = capsys.readouterr()
-        assert json.loads(out)["checks"]["credentials"] == "blocked"
-        assert "private-effort-fixture" not in out + err + caplog.text
+        for name in cc_agent._MODEL_VARS:
+            monkeypatch.delenv(name, raising=False)
+        yield
+
+
+def test_dispatcher_model_probe_never_logs_unrelated_settings(dispatcher_route, monkeypatch, capsys, caplog):
+    monkeypatch.setenv("RAPTOR_CC_MODEL", "offline-model")
+    monkeypatch.setenv("RAPTOR_CC_FALLBACK_MODEL", "*")
+    monkeypatch.setenv("RAPTOR_CC_EFFORT", "private-effort-fixture")
+    monkeypatch.setattr(sys, "argv", ["doctor", "--json"])
+    assert doctor.main() == 2
+    out, err = capsys.readouterr()
+    assert json.loads(out)["checks"]["credentials"] == "blocked"
+    assert "private-effort-fixture" not in out + err + caplog.text
+
+
+@pytest.mark.parametrize("primary,default,expected", [
+    ("", "session-default", "unverified"),
+    ("session-default", "session-default", "unverified"),
+    ("session-default", "offline-model", "passed"),
+    ("offline-model", "session-default", "passed"),
+])
+def test_dispatcher_session_default_resolution(dispatcher_route, monkeypatch, primary, default, expected):
+    monkeypatch.setenv("RAPTOR_CC_MODEL", primary)
+    monkeypatch.setenv("ANTHROPIC_MODEL", default)
+    assert doctor.diagnose()["checks"]["credentials"] == expected
+
+
+@pytest.mark.parametrize("name", ["RAPTOR_CC_FALLBACK_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"])
+def test_dispatcher_rejects_unresolved_secondary_model(dispatcher_route, monkeypatch, name):
+    monkeypatch.setenv("RAPTOR_CC_MODEL", "offline-model")
+    monkeypatch.setenv(name, "session-default")
+    assert doctor.diagnose()["checks"]["credentials"] == "blocked"
 
 
 @pytest.mark.parametrize("mode", ["missing", "disabled", "migration", "invalid"])
