@@ -13,19 +13,22 @@ from core.sandbox.errors import AgentVMExecutionError, SandboxSetupError
 from core.sandbox.tests.test_agent_vm_policy import _operator
 
 
-@pytest.mark.parametrize("capture,expected", [(True, "unavailable"), (False, "settled")])
-def test_run_record_reflects_outstanding_report_at_return(tmp_path, capture, expected):
+@pytest.mark.parametrize("capture,stream,expected", [
+    (True, False, "unavailable"), (False, True, "unavailable"), (False, False, "settled"),
+])
+def test_run_record_reflects_outstanding_report_at_return(tmp_path, capture, stream, expected):
     ledger = cc_agent.AgentSpend()
     result = subprocess.CompletedProcess([], 0, "", "")
     result.sandbox_info = {}
     with _operator(tmp_path), patch("core.sandbox.run_agent_vm", return_value=result):
         cc_agent.run_cc_agent(
-            cc_agent.CCDispatchConfig(claude_bin=cc_agent.GUEST_AGENT, capture_json_envelope=capture),
+            cc_agent.CCDispatchConfig(claude_bin=cc_agent.GUEST_AGENT, capture_json_envelope=capture,
+                                      stream_json=stream),
             target=tmp_path, prompt="fixture", caller_label="fixture", recheck=lambda: False, ledger=ledger,
         )
         assert ledger.settlement == ledger.vm_record["settlement"] == expected
         assert result.sandbox_info["vm_record"]["settlement"] == expected
-        if capture:
+        if capture or stream:
             assert ledger.reconcile() == 0 and ledger.settlement == "settled"
             assert ledger.vm_record["settlement"] == expected
 
