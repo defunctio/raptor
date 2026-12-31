@@ -196,12 +196,16 @@ def begin(token_id: str, child: Path, *, expect_report: bool = False) -> Iterato
         yield Booking(path)
 
 
-def reported(handle: str, amount: float) -> tuple[float, str]:
+def reported(handle: str, amount: float, *, dispatcher_floor: float = 0.0) -> tuple[float, str]:
     """Return the best observed total even if the report needs a retry."""
-    _check(_amount(amount))
+    _check(_amount(amount) and _amount(dispatcher_floor))
     try:
         with _locked(handle, wait=False) as path:
             data = _read(path)
+            if dispatcher_floor > data["dispatcher_usd"]:
+                # A failed finish may have lost the original receipt. Keep
+                # its amount separate from CLI usage until recovery confirms it.
+                data.update(dispatcher_usd=dispatcher_floor, dispatcher_status="unavailable", report_pending=True)
             total = max(amount, data["reported_usd"], data["dispatcher_usd"])
             if data["report_pending"] or amount > data["reported_usd"]:
                 # A rename may be visible even after directory fsync fails.
@@ -222,7 +226,7 @@ def reported(handle: str, amount: float) -> tuple[float, str]:
         # last atomic snapshot without trying to acknowledge or update it.
         data = _read(_directory() / (handle + ".json"))
         logger.warning("VM settlement record busy, report needs a retry")
-        return max(amount, data["reported_usd"], data["dispatcher_usd"]), "unavailable"
+        return max(amount, dispatcher_floor, data["reported_usd"], data["dispatcher_usd"]), "unavailable"
 
 
 def history() -> Iterator[dict]:

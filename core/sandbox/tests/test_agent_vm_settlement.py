@@ -91,6 +91,27 @@ def test_report_write_failure_never_certifies_a_lower_dispatcher_total(route, ca
     route.spend.assert_not_called()
 
 
+@pytest.mark.parametrize("recover_first", [False, True])
+def test_retry_retains_dispatcher_minimum_after_failed_finish(route, recover_first):
+    from core.llm.cc_agent import AgentSpend
+
+    with journal.begin(PUBLIC_ID, route.child, expect_report=True) as booking:
+        with patch.object(journal, "_write", side_effect=OSError), pytest.raises(OSError):
+            booking.finish(0.75, "settled")
+    ledger = AgentSpend(0.75, "unavailable", booking.handle)
+    route.spend.return_value.update(spent_usd=0.10)
+    if recover_first:
+        # Another worker could only see the initial zero before the retry.
+        assert journal.recover(booking.handle)["cost_is_lower_bound"]
+    assert ledger.reconcile(0.20) == 0.75 and ledger.settlement == "unavailable"
+    retry = journal.recover(booking.handle)
+    assert retry["dispatcher_usd"] == 0.75 and retry["reported_usd"] == 0.20
+    assert retry["cost_is_lower_bound"] and retry["reconciled_usd"] == 0.75
+    route.spend.return_value.update(spent_usd=0.75)
+    assert journal.recover(booking.handle)["status"] == "settled"
+    assert ledger.reconcile() == 0.75 and ledger.settlement == "settled"
+
+
 def test_recovered_total_survives_failed_save_and_later_failed_read(route):
     from core.llm.cc_agent import AgentSpend
 
@@ -346,22 +367,28 @@ def test_dispatch_registers_before_launch_and_recovers_with_the_real_local_dispa
             assert captured[0] not in path.read_text()
 
 
-@pytest.mark.parametrize("capture", [True, False])
-def test_only_json_dispatch_with_a_ledger_requires_report_acknowledgment(tmp_path, capture):
+@pytest.mark.parametrize("capture,stream,expected", [
+    (False, False, False), (True, False, True), (False, True, True), (True, True, True),
+])
+def test_only_json_dispatch_with_a_ledger_requires_report_acknowledgment(tmp_path, capture, stream, expected):
     from core.llm import cc_agent as agent
 
     ledger = agent.AgentSpend()
     with _operator(tmp_path), patch("core.sandbox.run_agent_vm"):
         agent.run_cc_agent(
-            agent.CCDispatchConfig(claude_bin=agent.GUEST_AGENT, capture_json_envelope=capture),
+            agent.CCDispatchConfig(claude_bin=agent.GUEST_AGENT, capture_json_envelope=capture,
+                                   stream_json=stream),
             target=tmp_path / "target", caller_label="fixture", prompt="sample",
             recheck=lambda: False, ledger=ledger,
         )
         prior, = journal.history()
-        assert prior["initial_status"] == "settled" and prior["report_pending"] is capture
-        assert ledger.settlement == prior["status"] == ("unavailable" if capture else "settled")
-        if capture:
-            assert ledger.reconcile() == 0.0 and ledger.settlement == "settled"
+        assert prior["initial_status"] == "settled" and prior["report_pending"] is expected
+        assert ledger.settlement == prior["status"] == ("unavailable" if expected else "settled")
+        if expected:
+            with patch.object(journal, "_write", side_effect=OSError):
+                assert ledger.reconcile(0.40) == 0.40 and ledger.settlement == "unavailable"
+            assert journal.recover(ledger.job)["cost_is_lower_bound"]
+            assert ledger.reconcile() == 0.40 and ledger.settlement == "settled"
         final, = journal.history()
         assert not final["report_pending"] and not final["cost_is_lower_bound"]
 
