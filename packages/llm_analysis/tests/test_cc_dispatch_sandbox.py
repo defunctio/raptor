@@ -346,7 +346,18 @@ def test_unserializable_guest_data_cannot_block_host_accounting(tmp_path, monkey
         assert "error" in row and "content" not in row
 
 
+@pytest.fixture
+def synthetic_slot(tmp_path, monkeypatch):
+    """The fake guest must never contend with real guests on the test host."""
+    from core.sandbox.agent_vm import capacity
+
+    monkeypatch.setattr(capacity, "_ROOT", tmp_path)
+    monkeypatch.setattr(capacity, "_resources", lambda: (4, 8192))
+    monkeypatch.delenv(capacity.MAX_GUESTS, raising=False)
+
+
 @pytest.mark.fresh_process
+@pytest.mark.usefixtures("synthetic_slot")
 @pytest.mark.parametrize("mode", ["env", "proxy"])
 @pytest.mark.parametrize("end", ["eof", "guest-error", "cancel"])
 def test_review_keeps_usage_but_rejects_result_after_channel_loss(tmp_path, monkeypatch, mode, end):
@@ -415,6 +426,7 @@ def test_review_keeps_usage_but_rejects_result_after_channel_loss(tmp_path, monk
 
 
 @pytest.mark.fresh_process
+@pytest.mark.usefixtures("synthetic_slot")
 @pytest.mark.parametrize("mode", ["env", "proxy"])
 def test_stalled_supervisor_keeps_received_usage_in_batch(tmp_path, monkeypatch, mode):
     import signal

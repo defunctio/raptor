@@ -22,7 +22,7 @@ from core.sandbox.errors import AgentVMExecutionError, SandboxSetupError
 from core.security.mac_key import _guard_key_launch, existing_key_launch_exclusions
 from core.source.streams import owned_fd
 
-from . import capacity, credentials
+from . import capacity, credentials, records
 from . import protocol as wire
 from .cancellation import current_batch
 from .transfer import Result, check_identity, open_root, prepare_checklists, protected_objects, snapshot
@@ -84,11 +84,16 @@ def _boot(vm: AgentVM) -> Iterator[socket.socket]:
             stdin=subprocess.PIPE, stdout=child.fileno(), stderr=subprocess.DEVNULL,
         )
         completed = False
+        trace = records.current()
+        if trace:
+            trace.cleanup = "unconfirmed"
         try:
             child.close()
             yield host
             completed = True
         finally:
+            if trace:
+                trace.move("cleanup")
             try:
                 assert proc.stdin is not None
                 proc.stdin.close()
@@ -108,6 +113,8 @@ def _boot(vm: AgentVM) -> Iterator[socket.socket]:
                 if completed:
                     raise wire.ProtocolError("VM supervisor teardown timed out") from exc
             else:
+                if trace and status == 0:
+                    trace.cleanup = "reaped"
                 if completed and status != 0:
                     raise wire.ProtocolError("VM supervisor exited abnormally")
 
@@ -207,6 +214,11 @@ def run_agent_vm(
         wire.remaining(deadline)
     except TimeoutError as exc:
         raise subprocess.TimeoutExpired(cmd, timeout, output=b"", stderr=b"") from exc
+    trace = records.current()
+    if trace:
+        trace.accelerator = vm.accelerator if vm.accelerator in ("kvm", "hvf", "tcg") else "unknown"
+        trace.revision = vm.revision
+        trace.manifest = vm.seal.manifest_sha256 if vm.seal else None
     committed = False
     result = None
     events: list[dict] = []
@@ -281,6 +293,14 @@ def run_agent_vm(
                     def send(tag: bytes, data: bytes) -> None:
                         sock.settimeout(wire.remaining(deadline))
                         sock.sendall(wire.frame(tag, data))
+                        if trace:
+                            trace.sent(tag, data)
+
+                    def receive(tag: bytes, data: bytes) -> bool:
+                        done = result.receive(tag, data)
+                        if trace and tag in (b"1", b"2", b"B"):
+                            trace.output_bytes += len(data)
+                        return done
 
                     boot_deadline = time.monotonic() + _BOOT_TIMEOUT_S
                     try:
@@ -292,10 +312,14 @@ def run_agent_vm(
                     # The supervisor opens QEMU's paths after admission. Refuse
                     # concurrent replacement or key rotation before any job bytes.
                     vm.check_seal()
+                    if trace:
+                        trace.move("transfer")
                     send(b"J", job)
                     snapshot(roots, send, exclude=excluded,
                              deadline=deadline, denied=blocked, projects=projects)
                     _expect(sock, deadline, wire.frame(b"A"))
+                    if trace:
+                        trace.transferred = True
                     if recheck and recheck():
                         raise wire.ProtocolError("target changed during VM input preparation")
                     if batch:
@@ -303,7 +327,9 @@ def run_agent_vm(
                     # From this point a lost connection may mean a *billed* job.
                     committed = True
                     send(b"G", b"")
-                    wire.relay(sock.fileno(), deadline=deadline, peer=peer, receive=result.receive)
+                    if trace:
+                        trace.move("running")
+                    wire.relay(sock.fileno(), deadline=deadline, peer=peer, receive=receive)
 
                 if output is not None:
                     # A create-only operation can still fill an absent config
@@ -311,7 +337,12 @@ def run_agent_vm(
                     check_identity(os.fstat(roots[output]), protected_objects([output]))
                     result.publish(roots[output])
 
+            if trace:
+                trace.move("queued")
             with capacity.reserve(deadline, batch.check if batch else None) as reservation:
+                if trace:
+                    trace.slots = reservation.slots
+                    trace.move("booting")
                 launch()
     except TimeoutError as exc:
         raise subprocess.TimeoutExpired(
@@ -321,6 +352,8 @@ def run_agent_vm(
     except (OSError, ValueError, RuntimeError, wire.ProtocolError) as exc:
         # Do not interpolate hostile paths, guest bytes or credentials.
         if batch and batch.failure is not None:
+            if trace:
+                trace.cancelled = True
             raise AgentVMExecutionError(
                 "Agent VM cancelled with its review batch",
                 stdout=bytes(result.stdout) if committed and result else b"",

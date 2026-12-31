@@ -51,6 +51,8 @@ class ImageSeal:
     """Detect replacement or revocation between admission, boot and first input."""
 
     files: tuple[tuple[Path, Fingerprint], ...]
+    revision: str | None = None
+    manifest_sha256: str | None = None
 
     def check(self) -> None:
         for path, expected in self.files:
@@ -180,7 +182,7 @@ def verify(image: Path, machine: str, *, deadline: float | None = None) -> Image
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         _require(manifest(image, machine, seen, deadline=deadline) == signed)
-        seal = ImageSeal(tuple(seen.items()))
+        seal = ImageSeal(tuple(seen.items()), _document(signed)["revision"], hashlib.sha256(signed).hexdigest())
         seal.check()
         return seal
     except TimeoutExpired:
