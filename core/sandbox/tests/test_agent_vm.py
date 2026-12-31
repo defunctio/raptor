@@ -19,7 +19,7 @@ import pytest
 from core.config import agent_vm as config
 from core.sandbox import SandboxSetupError
 from core.sandbox.agent_vm import protocol as wire
-from core.sandbox.agent_vm import capacity, runner
+from core.sandbox.agent_vm import capacity, runner, supervise
 from core.sandbox.errors import AgentVMExecutionError
 from core.testing.module_bindings import patch_module_attribute
 from core.testing.proxy_scope import isolated_proxy_scope
@@ -69,8 +69,12 @@ def test_hardware_acceleration_only(image, monkeypatch):
     with pytest.raises(SandboxSetupError, match="kvm"):
         runner._runtime()
     monkeypatch.setattr(config.os, "access", lambda p, m: p == "/dev/kvm" or access(p, m))
+    local_os = patch_module_attribute(monkeypatch, supervise, "os", "listxattr", lambda path: [], raising=False)
     linux = config.AgentVM.discover()
     assert (linux.machine, linux.accelerator) == ("q35", "kvm")
+    monkeypatch.delattr(local_os, "listxattr")
+    with pytest.raises(ValueError, match="readable file attributes"):
+        config.AgentVM.discover()
     monkeypatch.setattr(config.sys, "platform", "unsupported")
     assert not runner.check_agent_vm_available()
 

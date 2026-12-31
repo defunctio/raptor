@@ -302,7 +302,8 @@ stdout, stderr and report bodies. Network traffic and framing are excluded.
 Phase durations use the host monotonic clock in nanoseconds. Cleanup stays
 unconfirmed unless the supervisor exits successfully. Settlement records
 the state at return. A reviewer awaiting CLI accounting shows an incomplete
-status even if the dispatcher has finished. After processing the envelope,
+status even if the dispatcher has finished. After processing the JSON
+envelope or streaming JSON result,
 call `ledger.reconcile(reported_usd)` or `ledger.reconcile()` when there
 was no additional charge. Plain-text calls need no report acknowledgement.
 The original run record stays unchanged. Use the separate recovery command
