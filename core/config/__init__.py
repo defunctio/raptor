@@ -1477,6 +1477,7 @@ class RaptorConfig:
         names = (
             "RAPTOR_CC_VM_TRUSTED_SIGNERS", "RAPTOR_CC_VM_CREDENTIAL_POLICY",
             "RAPTOR_CC_VM_MAX_GUESTS", "RAPTOR_CC_VM_ACTIVITY", "RAPTOR_CC_VM_BACKEND",
+            "RAPTOR_CC_VM_PLACEMENT",
         )
         return {name: os.environ[name] for name in names if name in os.environ}
 

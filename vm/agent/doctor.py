@@ -13,7 +13,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from core.config import agent_vm_trust
-from core.config.agent_vm import AgentVM, requested_backend
+from core.config.agent_vm import AgentVM, requested_backend, requested_placement
 from core.llm import cc_agent
 from core.llm.cc_adapter import cc_transport_disabled
 from core.llm.litellm_migration import migration_required
@@ -68,9 +68,9 @@ def _credential_route() -> tuple[str, str]:
 
 def diagnose(*, probe: bool = False) -> dict:
     """Return fixed labels and hints only, even when a check raises with private details."""
-    backend = requested_backend()
-    if backend != "qemu":
-        return _blocked_backend(backend, probe)
+    placement, backend = requested_placement(), requested_backend()
+    if placement != "local" or backend != "qemu":
+        return _blocked_selection(placement, backend, probe)
     checks: dict[str, str] = {}
     hints = []
     arch = machine = accelerator = None
@@ -187,25 +187,30 @@ def diagnose(*, probe: bool = False) -> dict:
     elif "unverified" in checks.values():
         status = "unverified"
     return {
-        "schema": 1, "status": status, "backend": backend, "architecture": arch, "accelerator": accelerator,
+        "schema": 1, "status": status, "placement": placement, "backend": backend,
+        "architecture": arch, "accelerator": accelerator,
         "vm_slot_limit": slots,
         "credential_policy": policy, "credential_route": route, "checks": checks, "boot": boot, "remediation": hints,
     }
 
 
-def _blocked_backend(backend: str, probe: bool) -> dict:
-    """Skip all QEMU, image and credential checks for a different backend."""
-    arch = None
+def _blocked_selection(placement: str, backend: str, probe: bool) -> dict:
+    """Do not use a local machine's state to describe a remote request."""
+    arch: str | None = None
     checks = {"backend": "blocked"}
     hints = ["Unknown RAPTOR_CC_VM_BACKEND. Check the operator setting."]
-    if backend == "firecracker":
+    if placement != "local":
+        checks = {"placement": "blocked", "backend": "skipped"}
+        hints = ["Remote VM placement is unavailable. No worker was contacted."
+                 if placement == "remote" else "Unknown RAPTOR_CC_VM_PLACEMENT. Check the operator setting."]
+    elif backend == "firecracker":
         from vm.agent.firecracker_check import prerequisites
 
         arch, checks, hints = prerequisites()
         checks["backend"] = "blocked"
         hints.insert(0, "Firecracker execution is unavailable. Static results cannot authorize a boot.")
     return {
-        "schema": 1, "status": "blocked", "backend": backend, "architecture": arch,
+        "schema": 1, "status": "blocked", "placement": placement, "backend": backend, "architecture": arch,
         "accelerator": None, "vm_slot_limit": 0, "credential_policy": "skipped",
         "credential_route": "skipped", "checks": checks,
         "boot": "blocked" if probe else "not_requested", "remediation": hints,
@@ -222,8 +227,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, sort_keys=True))
     else:
         print("Agent VM", report["status"].replace("_", " "))
+        print("  Placement", report["placement"])
         print("  Backend", report["backend"])
-        print("  Host", report["architecture"] or "unsupported", report["accelerator"] or "")
+        host = "skipped" if report["placement"] != "local" else report["architecture"] or "unsupported"
+        print("  Host", host, report["accelerator"] or "")
         print("  Credential policy", report["credential_policy"])
         print("  Credential route", report["credential_route"])
         for check, value in report["checks"].items():

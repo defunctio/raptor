@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
-from core.config.agent_vm import AgentVM, check_backend
+from core.config.agent_vm import AgentVM, check_local_qemu
 from core.config.agent_vm_trust import VerificationDeadline
 from core.sandbox.errors import AgentVMExecutionError, SandboxSetupError
 from core.security.mac_key import _guard_key_launch, existing_key_launch_exclusions
@@ -31,9 +31,9 @@ _SETUP = "See docs/agent-vm.md for guest installation and host requirements."
 _BOOT_TIMEOUT_S = 60.0
 
 
-def require_supported_backend() -> None:
+def require_local_qemu() -> None:
     try:
-        check_backend()
+        check_local_qemu()
     except ValueError as exc:
         raise SandboxSetupError(str(exc), _SETUP) from exc
 
@@ -60,7 +60,7 @@ def check_agent_vm_available() -> bool:
 
 
 def _command(vm: AgentVM) -> list[str]:
-    require_supported_backend()
+    require_local_qemu()
     vm.check_seal()
     # No default devices, disks, virtfs, NIC, QMP, interactive monitor or
     # inherited user configuration. No guest-controlled value goes on argv.
@@ -181,7 +181,7 @@ def _expect(sock: socket.socket, deadline: float, data: bytes) -> None:
 
 def check_guest_boot() -> None:
     """Accept the production greeting and tear down before sending a single frame."""
-    require_supported_backend()
+    require_local_qemu()
     deadline = time.monotonic() + _BOOT_TIMEOUT_S
     with capacity.reserve(deadline):
         _probe(deadline)
@@ -194,7 +194,7 @@ def _probe(deadline: float) -> None:
     with _boot(vm) as sock:
         _expect(sock, deadline, wire.frame(b"V", wire.VERSION))
         vm.check_seal()
-        require_supported_backend()
+        require_local_qemu()
 
 
 def run_agent_vm(
@@ -214,7 +214,7 @@ def run_agent_vm(
     refuse_unsupported_original_journal_execution()
     if not cmd or cmd[0] != wire.AGENT or not math.isfinite(timeout) or timeout <= 0:
         raise SandboxSetupError("Invalid agent VM command or timeout")
-    require_supported_backend()
+    require_local_qemu()
     env = credentials.checked_environment(dispatcher, env, proxy_hosts)
     batch = current_batch()
     if batch:
@@ -288,7 +288,7 @@ def run_agent_vm(
             def launch() -> None:
                 nonlocal committed
                 # The operator's selection can change while waiting for a slot.
-                require_supported_backend()
+                require_local_qemu()
                 blocked = denied | frozenset(
                     (dev, ino) for dev, ino, _ in existing_key_launch_exclusions()
                 )
@@ -308,7 +308,7 @@ def run_agent_vm(
                         # Recheck every input frame. The final grant has its own
                         # check immediately before entering the committed state.
                         if not committed:
-                            require_supported_backend()
+                            require_local_qemu()
                         sock.settimeout(wire.remaining(deadline))
                         sock.sendall(wire.frame(tag, data))
                         if trace:
@@ -342,7 +342,7 @@ def run_agent_vm(
                         raise wire.ProtocolError("target changed during VM input preparation")
                     if batch:
                         batch.check()
-                    require_supported_backend()
+                    require_local_qemu()
                     # From this point a lost connection may mean a *billed* job.
                     committed = True
                     send(b"G", b"")

@@ -78,6 +78,7 @@ class Trace:
             self.feed.update(self, final=record)
         return {
             **record, "runtime": self.runtime,
+            "placement": "local" if self.runtime is not None else None,
             "protocol": protocol.VERSION.decode("ascii") if self.runtime is not None else None,
             "image_revision": self.revision, "signed_manifest_sha256": self.manifest,
             "input_sha256": self.inputs.hexdigest() if self.transferred else None,
