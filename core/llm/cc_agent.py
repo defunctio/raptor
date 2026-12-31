@@ -9,12 +9,15 @@ import re
 import subprocess
 import time
 from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from core.llm.cc_adapter import CCDispatchConfig
+from core.llm.budget_errors import LLMBudgetExceededError
+from core.llm.dispatcher import vm_settlement
 from core.sandbox.agent_vm import credentials
+from core.sandbox.agent_vm.cancellation import ReviewBatchCancelled
 from core.sandbox.agent_vm.protocol import AGENT as GUEST_AGENT
 from core.sandbox.agent_vm.protocol import PORT, PROMPT
 from core.sandbox.agent_vm.protocol import RAPTOR as GUEST_RAPTOR
@@ -64,6 +67,7 @@ class _CCProxyCredentials:
     token_id: str
     child_socket: Path
     budget_usd: float
+    job: str | None = None
 
 
 class _CredentialConfigurationError(RuntimeError):
@@ -74,17 +78,36 @@ class _CredentialConfigurationError(RuntimeError):
 class AgentSpend:
     """One dispatch's host ledger, available even if the VM times out."""
 
+    _report_floor: float = field(default=0.0, init=False, repr=False)
+    _total_floor: float = field(default=0.0, init=False, repr=False)
     dispatcher_usd: float = 0.0
     settlement: str | None = None
+    job: str | None = None
 
     def reconcile(self, reported_usd: float = 0.0) -> float:
+        from core.llm.cost import sanitize_cost
         from core.llm.dispatcher.client import reconcile_child_spend
 
-        try:
-            return reconcile_child_spend(self.dispatcher_usd, reported_usd)
-        except OverflowError:
-            # Unrepresentable CLI metadata must not erase a real booking.
-            return self.dispatcher_usd
+        # Keep the highest sanitized report through a local write failure.
+        # A retry with no new output must not acknowledge a lower amount.
+        self._report_floor = reconcile_child_spend(self._report_floor, reported_usd)
+        dispatcher_floor = sanitize_cost(self.dispatcher_usd)
+        amount = max(dispatcher_floor, self._report_floor)
+        if self.job:
+            try:
+                recorded, self.settlement = vm_settlement.reported(
+                    self.job, self._report_floor, dispatcher_floor=dispatcher_floor,
+                )
+                amount = max(amount, recorded)
+            except LLMBudgetExceededError:
+                raise
+            except (OSError, ValueError, RuntimeError):
+                self.settlement = "unavailable"
+                logger.warning("Could not retain the VM report floor for recovery")
+        # Recovery can observe more usage than this dispatch originally saw.
+        # Keep that charge through read failures without attributing it to the CLI.
+        self._total_floor = max(self._total_floor, amount)
+        return self._total_floor
 
 
 def _guest_models(
@@ -180,9 +203,15 @@ def _setup_cc_proxy_credentials(
             if valid_id and isinstance(identity, str):
                 try:
                     revoke_child_token(identity)
+                except LLMBudgetExceededError:
+                    raise
                 except (RuntimeError, OSError):
                     logger.warning("Could not revoke rejected dispatcher child grant")
             raise _CredentialConfigurationError("dispatcher did not confirm a valid scoped child token")
+    if minted["token_id"] == minted["token"] or (
+        "models" in minted and not re.fullmatch("[0-9a-f]{16}", minted["token_id"])
+    ):
+        raise _CredentialConfigurationError("invalid public child reference")
     return _CCProxyCredentials(minted["token"], minted["token_id"], child, budget)
 
 
@@ -190,36 +219,33 @@ def _settle_cc_proxy_credentials(
     creds: _CCProxyCredentials, run_dir: Path | None, log_label: str,
 ) -> AgentSpend:
     """Stop new admissions before waiting for the last usage booking."""
-    from core.llm.cost import sanitize_cost
     from core.llm.dispatcher.client import (
         child_token_spend,
         revoke_child_token,
     )
     revoked = False
     try:
-        revoked = revoke_child_token(creds.token_id).get("revoked") is True
+        receipt = revoke_child_token(creds.token_id)
+        revoked = receipt.get("revoked") is True and (
+            creds.job is None or receipt.get("token_id") == creds.token_id
+        )
+    except LLMBudgetExceededError:
+        raise
     except (RuntimeError, OSError):
         logger.warning("%s could not revoke the child token", log_label)
     spend: dict = {}
     try:
         spend = child_token_spend(creds.token_id, wait_for_settlement=True)
+        if creds.job is not None and spend.get("token_id") != creds.token_id:
+            spend = {}
+    except LLMBudgetExceededError:
+        raise
     except (RuntimeError, OSError):
         logger.warning("%s could not read child-token spend", log_label)
     pending = spend.get("requests_in_flight")
     unpriced = spend.get("unpriced_requests")
     unscanned = spend.get("unscanned_requests")
-    raw = spend.get("spent_usd")
-    booked = sanitize_cost(raw)
-    # A drained request can still lack a price or a usable usage record.
-    # Never mistake a missing or malformed ledger for a completed zero.
-    if (not revoked or spend.get("status") != "revoked"
-            or any(type(n) is not int or n < 0 for n in (pending, unpriced, unscanned))
-            or type(raw) not in (float, int) or raw != booked or unscanned):
-        settlement = "unavailable"
-    elif pending:
-        settlement = "pending"
-    else:
-        settlement = "unpriced" if unpriced else "settled"
+    booked, settlement = vm_settlement.classify(spend, revoked)
     if settlement != "settled":
         logger.warning("%s child-token settlement %s, recorded cost is a lower bound",
                        log_label, settlement)
@@ -234,6 +260,7 @@ def _settle_cc_proxy_credentials(
             from core.json import save_json
             save_json(run_dir / "cc-proxy-spend.json", {
                 "token_id": creds.token_id,
+                **({"vm_job": creds.job} if creds.job else {}),
                 "budget_usd": creds.budget_usd,
                 "dispatcher_spent_usd": booked,
                 # Skills use plain output. Reviewers reconcile the envelope
@@ -328,6 +355,9 @@ def run_cc_agent(
     mandatory = credentials.required()
     mode = "proxy" if mandatory else _cc_credential_mode()
     creds = None
+    booking = None
+    setup_refused = False
+    recovery = ExitStack()
     try:
         try:
             config, model_env, models = _guest_models(config, proxy=mode == "proxy")
@@ -344,6 +374,18 @@ def run_cc_agent(
             else:
                 env = _guest_env(None, skill=output is not None)
             env.update(model_env)
+            # Only the dispatcher's public correlation ID may go to disk.
+            # Older integrations can return opaque IDs with no public format.
+            if creds is not None and (mandatory or re.fullmatch("[0-9a-f]{16}", creds.token_id)):
+                booking = recovery.enter_context(vm_settlement.begin(
+                    creds.token_id, creds.child_socket,
+                    expect_report=ledger is not None and (config.stream_json or config.capture_json_envelope),
+                ))
+                creds = replace(creds, job=booking.handle)
+                if ledger is not None:
+                    ledger.job = booking.handle
+        except LLMBudgetExceededError:
+            raise
         except (RuntimeError, ValueError, OSError, KeyError, TypeError) as exc:
             # A dispatcher or cloud SDK error may echo a credential.
             detail = str(exc) if isinstance(exc, _CredentialConfigurationError) else type(exc).__name__
@@ -360,14 +402,30 @@ def run_cc_agent(
                 env=env, caller_label=caller_label, events_output=events_output,
                 proxy_hosts=hosts, dispatcher=child, recheck=recheck,
             )
+    except (SandboxSetupError, ReviewBatchCancelled):
+        # Batch admission checks run before the grant. A running guest is
+        # stopped via its channel and may still have produced a CLI report.
+        setup_refused = True
+        raise
     finally:
-        if creds is not None:
-            try:
-                booked = _settle_cc_proxy_credentials(creds, output, caller_label)
-                if ledger is not None:
-                    ledger.dispatcher_usd = booked.dispatcher_usd
-                    ledger.settlement = booked.settlement
-            except Exception:
-                if ledger is not None:
-                    ledger.settlement = "unavailable"
-                logger.warning("%s: credential-proxy settlement failed", caller_label)
+        with recovery:
+            if creds is not None:
+                try:
+                    booked = _settle_cc_proxy_credentials(creds, output, caller_label)
+                    if ledger is not None:
+                        ledger.dispatcher_usd = booked.dispatcher_usd
+                    settlement = booked.settlement
+                    if booking is not None:
+                        settlement = booking.finish(
+                            booked.dispatcher_usd, settlement or "unavailable", setup_refused=setup_refused,
+                        )
+                    if ledger is not None:
+                        ledger.settlement = settlement
+                except LLMBudgetExceededError:
+                    if ledger is not None:
+                        ledger.settlement = "unavailable"
+                    raise
+                except Exception:
+                    if ledger is not None:
+                        ledger.settlement = "unavailable"
+                    logger.warning("%s: credential-proxy settlement failed", caller_label)

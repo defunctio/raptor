@@ -527,6 +527,8 @@
     "core/sandbox/tests/socket_server.py": "ea1f08384fd16cb00f2a05002b4e5a0899ed867359cf10470ee7df20875130d6",
     "core/sandbox/tests/test_agent_vm.py": "3dd249f661bed22be3b283b66001f3a719fd4714db68ac546f60e53eccd523f2",
     "core/sandbox/tests/test_agent_vm_native.py": "04fc85cd1c1cc50c0ba717eb4d8d7b33df64bf286ea4d40e6d1df4cbae3e91a2",
+    "core/sandbox/tests/test_agent_vm_policy.py": "ea46059dc627039f353a0af74aaf90394cb555d69cb7d4e291f4e19dd76a576b",
+    "core/sandbox/tests/test_agent_vm_settlement.py": "0f337ea002950353036cbcce257f855014f3927172e3d972baa12dfc133d0a09",
     "core/sandbox/tests/test_agent_vm_toolkit.py": "85c81b53c688474d2d1ab1e10e58feb8290653e30227ef9f6c00e80d57cc9179",
     "core/sandbox/tests/test_agent_vm_trust.py": "9826f9f0624327f054af09f1d371d8fa67d7678aa66a344885a69d73e61c8ce9",
     "core/sandbox/tests/test_audit_failclosed.py": "da7607dc982a91af3e5d886e116f2bb9383d88342a3d6c2c653e13856f73218e",
@@ -24090,6 +24092,14 @@
       "count": 1,
       "contract": "non-cli-probe",
       "purpose": "Observe the isolated supervisor launch, verify the sole accelerator and check that each offline probe process group exits."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_settlement.py",
+      "scope": "test_dead_worker_leaves_only_a_public_reference_and_releases_lock",
+      "signature": "34882b824bbff8e3fb2a1cd2f5f6965de856a13a8ec34096060413d93155a7d4",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Exit a disposable offline worker without finalizers to verify release of the settlement lock and durable recovery of a public job reference."
     },
     {
       "path": "core/sandbox/tests/test_agent_vm_toolkit.py",

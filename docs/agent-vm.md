@@ -184,8 +184,10 @@ cannot relax a mandatory policy.
   caller receives the result.
   The orchestration cost summary sets `cost_is_lower_bound` and counts
   `incomplete_proxy_settlements` by status, even for a zero initial charge.
-  A forcibly killed worker cannot perform settlement. Its VM is still stopped
-  and the token expires automatically. An unavailable child route or failed
+  A forcibly killed worker cannot perform settlement. Its VM is still stopped.
+  [Recover the charge](agent-vm-reconciliation.md) from another authenticated
+  worker while the dispatcher remains available. Unrevoked tokens still expire.
+  An unavailable child route or failed
   mint blocks that job. Proxy mode supports the
   Anthropic API and Bedrock routes.
 - Without a dispatcher the default is `env`. A small explicit allowlist
