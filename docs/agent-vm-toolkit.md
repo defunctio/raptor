@@ -46,6 +46,14 @@ the current CPU's selected binaries and listed skill files enter the build
 context from the recipe directory. Test any shared libraries a helper
 needs inside the image. The guest only includes the runtime tree.
 
+The committed recipe is extracted with private permissions even when the
+builder runs as root. External recipes must already meet the permission
+checks. The first APT install requests the selected versions, including
+a matching `python3-venv` by default. The builder checks installed versions
+again before writing the inventory. If the base image already contains a
+newer package, the build refuses to downgrade it. Review a compatible
+base and recipe together before retrying.
+
 ## Discover tools within existing permissions
 
 Skill jobs already have a read grant to `$RAPTOR_DIR` in the guest.

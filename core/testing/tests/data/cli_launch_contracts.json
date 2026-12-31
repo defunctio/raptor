@@ -527,6 +527,7 @@
     "core/sandbox/tests/socket_server.py": "ea1f08384fd16cb00f2a05002b4e5a0899ed867359cf10470ee7df20875130d6",
     "core/sandbox/tests/test_agent_vm.py": "3dd249f661bed22be3b283b66001f3a719fd4714db68ac546f60e53eccd523f2",
     "core/sandbox/tests/test_agent_vm_native.py": "30c638d6fe97582ece6725c69d1384241b56661613b35692a36b8e9fb45c72e7",
+    "core/sandbox/tests/test_agent_vm_toolkit.py": "85c81b53c688474d2d1ab1e10e58feb8290653e30227ef9f6c00e80d57cc9179",
     "core/sandbox/tests/test_audit_failclosed.py": "da7607dc982a91af3e5d886e116f2bb9383d88342a3d6c2c653e13856f73218e",
     "core/sandbox/tests/test_audit_propagation.py": "15d5f153af9977947299b2dc82d1c28b3e9cba94fe3750be687aa9c37f35eeb8",
     "core/sandbox/tests/test_bare_run_attribution.py": "08692ac249c3e3e459093f4cf77251fabb10b4256b002c9562c809583b7d1b2e",
@@ -24088,6 +24089,38 @@
       "count": 1,
       "contract": "non-cli-probe",
       "purpose": "Observe the isolated supervisor launch, verify the sole accelerator and check that each offline probe process group exits."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_toolkit.py",
+      "scope": "test_build_stages_private_recipe_even_when_tar_preserves_permissions",
+      "signature": "40a33c9dca876bc71ea8d61a2c9c33da8e4d8fbaf3e95196d034ce1be7e25930",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Initialize a temporary local Git tree for the archive permissions check."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_toolkit.py",
+      "scope": "test_build_stages_private_recipe_even_when_tar_preserves_permissions",
+      "signature": "d0d1091be45146ce69022b44449f06ff840e5b57b63b786ad33a94215481be41",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Stage only synthetic VM build inputs and committed recipe files in the temporary Git tree."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_toolkit.py",
+      "scope": "test_build_stages_private_recipe_even_when_tar_preserves_permissions",
+      "signature": "4c541b13613233d8cba28effe0e2eeab6b7156b3d08f629bd099e2b378572754",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Test extraction with preserved modes using a local tree and a stub Docker command."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_toolkit.py",
+      "scope": "test_initial_install_uses_pins_and_refuses_downgrades",
+      "signature": "43fb97d603305217463a1b726e4cfc47a7403a2b8b343d0f5946944a09f37eec",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Run the initial installation script against a fake package manager with no network or real package installation."
     },
     {
       "path": "core/sandbox/tests/test_audit_failclosed.py",
