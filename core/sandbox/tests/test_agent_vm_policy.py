@@ -17,14 +17,16 @@ from core.llm.dispatcher import client, spawn
 from core.llm.dispatcher.auth import CredentialStore
 from core.llm.dispatcher.server import LLMDispatcher
 from core.sandbox import SandboxSetupError
-from core.sandbox.agent_vm import credentials, runner
+from core.sandbox.agent_vm import capacity, credentials, runner
 from core.sandbox.tests.test_agent_vm_native import guest as guest
+from core.sandbox.tests.test_agent_vm_native import probe_settings
 from vm.agent import doctor
 
 
 @contextmanager
 def _operator(root):
     settings = {
+        **capacity.operator_env(),
         "HOME": str(root), "PATH": os.defpath, "XDG_DATA_HOME": str(root / "data"),
         "RAPTOR_CC_CREDENTIAL_MODE": "env", credentials.POLICY: "dispatcher-only",
         "RAPTOR_CC_MODEL": "vm-policy-probe", "_RAPTOR_TRUSTED": "1",
@@ -50,6 +52,15 @@ def _operator(root):
                 yield dispatcher
         finally:
             dispatcher.shutdown()
+
+
+def test_direct_probe_environments_retain_only_the_operator_limit(tmp_path, monkeypatch):
+    monkeypatch.setenv(capacity.MAX_GUESTS, "1")
+    monkeypatch.setenv("AWS_PROFILE", "ignored")
+    settings = probe_settings(tmp_path)
+    assert settings[capacity.MAX_GUESTS] == "1" and "AWS_PROFILE" not in settings
+    with _operator(tmp_path):
+        assert os.environ[capacity.MAX_GUESTS] == "1" and "AWS_PROFILE" not in os.environ
 
 
 def _call(root):

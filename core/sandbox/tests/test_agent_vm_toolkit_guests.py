@@ -9,6 +9,7 @@ import pytest
 
 from core.orchestration import skill_dispatch as skill
 from core.sandbox.tests.test_agent_vm_native import guest as guest
+from core.sandbox.tests.test_agent_vm_native import probe_settings
 from core.testing.proxy_scope import isolated_proxy_scope
 
 pytestmark = [pytest.mark.integration, pytest.mark.fresh_process, pytest.mark.usefixtures("guest")]
@@ -21,13 +22,8 @@ def test_fresh_toolkit_skill(tmp_path, name):
     assert {"greeting", "tally"} <= inventory["skills"].keys()
     output = tmp_path / "reports"
     output.mkdir()
-    settings = {
-        "HOME": str(tmp_path), "PATH": os.defpath, "RAPTOR_CC_MODEL": "vm-probe",
-        "RAPTOR_CC_CREDENTIAL_MODE": "env", "_RAPTOR_TRUSTED": "1",
-        "XDG_DATA_HOME": str(tmp_path / "data"),
-    }
     with (
-        patch.dict(os.environ, settings, clear=True), isolated_proxy_scope(),
+        patch.dict(os.environ, probe_settings(tmp_path), clear=True), isolated_proxy_scope(),
         patch.object(skill, "start_lifecycle", return_value=skill.LifecycleStart(output)),
         patch.object(skill, "_complete_lifecycle") as complete,
         patch.object(skill, "fail_lifecycle") as fail,
