@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 from core.config.agent_vm import AgentVM, check_backend
+from core.config.agent_vm_trust import VerificationDeadline
 from core.sandbox.errors import AgentVMExecutionError, SandboxSetupError
 from core.security.mac_key import _guard_key_launch, existing_key_launch_exclusions
 from core.source.streams import owned_fd
@@ -40,10 +41,8 @@ def require_supported_backend() -> None:
 def _runtime(*, deadline: float | None = None) -> AgentVM:
     try:
         return AgentVM.discover(deadline=deadline)
-    except TimeoutError as exc:
-        if deadline is not None:
-            raise
-        raise SandboxSetupError("Timed out reading the agent VM image", _SETUP) from exc
+    except VerificationDeadline:
+        raise
     except OSError as exc:
         raise SandboxSetupError("Missing or unreadable agent VM image", _SETUP) from exc
     except ValueError as exc:

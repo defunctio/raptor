@@ -44,7 +44,8 @@ def _credential_route() -> tuple[str, str]:
                     or worker.stat().st_nlink != 1):
                 return "proxy", "blocked"
             if credentials.required():
-                config = cc_agent.CCDispatchConfig(claude_bin=cc_agent.GUEST_AGENT)
+                # Skip the unrelated effort factory, which logs invalid input.
+                config = cc_agent.CCDispatchConfig(claude_bin=cc_agent.GUEST_AGENT, effort=None)
                 _, _, models = cc_agent._guest_models(config, proxy=True)
                 if not models:
                     return "proxy", "unverified"
