@@ -3,9 +3,11 @@
 import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from core.sandbox.agent_vm import capacity
 from core.testing.module_bindings import patch_module_attribute
 from vm.agent import acceptance
 
@@ -107,3 +109,29 @@ def test_missing_accelerator_is_unavailable_and_has_no_cleanup_claim(monkeypatch
     assert result["revision"] == COMMIT and result["status"] == "unavailable"
     assert result["requested_accelerator"] == expected and result["accelerator"] is None
     assert result["confirmed_boots"] == 0 and result["surviving_guest_groups"] is None
+
+
+@pytest.mark.parametrize("cap", [None, "1"])
+def test_clean_acceptance_environment_keeps_only_capacity_setting(tmp_path, monkeypatch, cap):
+    monkeypatch.delenv(capacity.MAX_GUESTS, raising=False)
+    if cap is not None:
+        monkeypatch.setenv(capacity.MAX_GUESTS, cap)
+    monkeypatch.setenv("RAPTOR_CC_MODEL", "ignored")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "ignored")
+    run = Mock()
+    patch_module_attribute(monkeypatch, acceptance, "subprocess", "run", run)
+    monkeypatch.setattr(acceptance, "_summarize", lambda *_: {})
+    acceptance._exercise(tmp_path, Path("tool"), "tcg", "x86_64")
+    env = run.call_args.kwargs["env"]
+    assert env.get(capacity.MAX_GUESTS) == cap
+    assert "RAPTOR_CC_MODEL" not in env and "ANTHROPIC_API_KEY" not in env
+
+
+@pytest.mark.parametrize("cap", ["", "0", "257"])
+def test_invalid_guest_limit_refused_before_build(monkeypatch, cap):
+    monkeypatch.setenv(capacity.MAX_GUESTS, cap)
+    monkeypatch.setattr(acceptance.sys, "path", list(acceptance.sys.path))
+    monkeypatch.setattr(acceptance, "_trusted", lambda _: True)
+    monkeypatch.setattr(acceptance, "_hypervisor", lambda *_: pytest.fail("invalid guest limit"))
+    result = acceptance.run(COMMIT, emulated=True)
+    assert result["status"] == "refused" and result["reason"] == "invalid_guest_limit"

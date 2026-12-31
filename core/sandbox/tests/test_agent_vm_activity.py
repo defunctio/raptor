@@ -145,6 +145,31 @@ def test_simultaneous_guests_then_independent_cancellation(feed):
     assert sorted(j["exit_reason"] for j in stopped) == ["cancelled"] + ["completed"] * 3
 
 
+def test_dashboard_waits_for_a_durable_reviewer_report(tmp_path):
+    ledger = cc_agent.AgentSpend()
+
+    def spend(identity, **kwargs):
+        return dict(token_id=identity, status="revoked", spent_usd=0.10, requests_made=1,
+                    requests_in_flight=0, unpriced_requests=0, unscanned_requests=0)
+
+    with _operator(tmp_path), patch("core.sandbox.run_agent_vm"), patch.object(client, "child_token_spend", spend):
+        os.environ[activity.OPTION] = "1"
+        cc_agent.run_cc_agent(
+            cc_agent.CCDispatchConfig(claude_bin=cc_agent.GUEST_AGENT), target=tmp_path / "fixture",
+            caller_label="fixture", prompt="private-prompt", recheck=lambda: False, ledger=ledger,
+        )
+        before = _one()
+        assert before["settlement"] == "unavailable" and before["usd"] == 0.10
+        with patch.object(vm_settlement, "_write", side_effect=OSError):
+            assert ledger.reconcile(0.40) == 0.40
+        assert vm_settlement.recover(ledger.job)["cost_is_lower_bound"]
+        assert _one() == before
+        assert ledger.reconcile() == 0.40
+        final = _one()
+        assert final["id"] == before["id"] and final["settlement"] == "settled"
+        assert final["usd"] == 0.40 and not final["booking_missing"]
+
+
 def test_local_dispatcher_recovery_updates_one_row_without_viewer_action(tmp_path):
     ledger = cc_agent.AgentSpend()
 
@@ -331,6 +356,7 @@ def test_probe_activity_with_local_dispatcher(tmp_path, monkeypatch):
             config, prompt="offline review", target=target, recheck=lambda: False,
             caller_label="fixture", ledger=ledger,
         )
+        ledger.reconcile()
         job = _one()
         assert job["accelerator"] == runner._runtime().accelerator
         assert list(dict.fromkeys(phases)) == ["queued", "booting", "transfer", "running", "settling", "stopped"]

@@ -17,6 +17,7 @@ from unittest.mock import patch
 import pytest
 
 from core.config.agent_vm import AgentVM
+from core.sandbox.agent_vm import capacity
 from core.sandbox.agent_vm import protocol as wire
 from core.sandbox.agent_vm import runner
 from core.testing.module_bindings import patch_module_attribute
@@ -54,7 +55,7 @@ def guest(monkeypatch, tmp_path, record_property):
         Path(qemu).resolve(strict=True), image / "vmlinuz", image / "initramfs.cpio.gz",
         "virt" if arch == "aarch64" else "q35", accel,
     )
-    monkeypatch.setattr(runner, "_runtime", lambda: vm)
+    monkeypatch.setattr(runner, "_runtime", lambda **kw: vm)
     # On a shared CPU a software-emulated kernel can take over a minute
     # to unpack its initramfs. Only the synthetic probe gets extra time.
     if accel == "tcg":
@@ -65,10 +66,12 @@ def guest(monkeypatch, tmp_path, record_property):
     launched = []
     greetings = []
     expect = runner._expect
+    limits = capacity.operator_env()
 
     def record(cmd, **kwargs):
         # QEMU gets exactly one accelerator. No fallback list or optional
         # acceleration. Count a boot only once the probe answers.
+        assert capacity.operator_env() == limits
         assert kwargs["start_new_session"]
         assert cmd.count("-accel") == 1 and cmd[cmd.index("-accel") + 1] == accel
         assert cmd[cmd.index("-machine") + 1] == f"{vm.machine},dump-guest-core=off"
@@ -215,6 +218,7 @@ def test_guest_dispatch(guest, tmp_path, monkeypatch, route):
     # The full probe contains only the synthetic CLI. Keep local configuration
     # and provider settings out of these checks, even for direct pytest runs.
     settings = {
+        **capacity.operator_env(),
         "HOME": str(tmp_path), "PATH": os.defpath, "RAPTOR_CC_MODEL": "vm-probe",
         "RAPTOR_CC_CREDENTIAL_MODE": "env", "_RAPTOR_TRUSTED": "1",
         "XDG_DATA_HOME": str(tmp_path / "data"),
