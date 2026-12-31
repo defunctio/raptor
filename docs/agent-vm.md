@@ -237,11 +237,12 @@ fewer than 3 logical CPUs or 4608 MiB cannot admit a guest.
 
 Set `RAPTOR_CC_VM_MAX_GUESTS` to an integer from 1 to 256 in the operator
 environment to lower the automatic ceiling. An empty or invalid setting
-blocks launch. The doctor's JSON field `vm_slot_limit` reports the local
-ceiling, including CPU affinity and visible Linux cgroup v2 limits. It
-doesn't measure current availability. This is admission accounting for
-fixed-size guests. Choose a lower ceiling on hosts with other heavy
-workloads or resource limits the process cannot see.
+blocks launch. Benchmark and acceptance probes retain this setting in
+their clean host environments. The doctor's JSON field `vm_slot_limit`
+reports the local ceiling, including CPU affinity and visible Linux
+cgroup v2 limits. It doesn't measure current availability. Choose a
+lower ceiling on hosts with other heavy workloads or resource limits
+the process cannot see.
 
 Callers under one effective user sharing the same local `/tmp` coordinate
 through private, empty lock files. Separate accounts and private mount
@@ -251,12 +252,15 @@ are written there. The operator and local filesystem must be trusted.
 
 Up to 256 requests wait in registration order. Waiting consumes queue
 space and counts against the job deadline. A full queue or unsafe queue
-directory blocks admission. A stricter ceiling on an active caller also
-limits new admissions until it exits. Review cancellation interrupts the
-wait before a route or guest is opened. The VM supervisor holds the slot
-through teardown even if the worker dies. The kernel releases the lock
-on last close and the next caller removes abandoned markers. Completed
-jobs expose `vm_queue_seconds` and `vm_slot_limit` in `sandbox_info`.
+directory blocks admission. At the front of the queue the caller rechecks
+the operator ceiling and current resource limits before taking a slot.
+A stricter ceiling on an active caller also limits new admissions until it
+exits. Unrelated Python forks close their copies of queue descriptors.
+Review cancellation interrupts the wait before a route or guest is opened.
+The VM supervisor holds the slot through teardown even if the worker dies.
+The kernel releases the lock on last close and the next caller removes
+abandoned markers. Completed jobs expose `vm_queue_seconds` and
+`vm_slot_limit` in `sandbox_info`.
 
 ## Data and limits
 

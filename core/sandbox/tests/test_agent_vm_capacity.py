@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -144,6 +146,101 @@ def test_active_stricter_caller_and_last_descriptor_control_release(vm_capacity,
     with capacity.reserve(time.monotonic() + 2) as slot:
         assert slot.slots == 3
         assert not list(vm_capacity.glob("w-*"))
+
+
+@contextmanager
+def _unrelated_fork():
+    """Keep an inert non-exec child alive until the caller has reused the slot."""
+    read, write = os.pipe()
+    child = None
+    try:
+        child = os.fork()
+        if child == 0:
+            try:
+                os.close(write)
+                os.read(read, 1)
+                os._exit(int(bool(capacity.supervisor_fds())))
+            except BaseException:
+                os._exit(2)
+        yield
+    finally:
+        os.close(read)
+        os.close(write)
+        if child:
+            assert os.waitpid(child, 0) == (child, 0)
+
+
+def test_unrelated_fork_does_not_retain_a_completed_slot(vm_capacity):
+    with ExitStack() as children:
+        with capacity.reserve(time.monotonic() + 2):
+            children.enter_context(_unrelated_fork())
+            with pytest.raises(TimeoutError), capacity.reserve(time.monotonic() + 0.1):
+                pytest.fail("the child unlocked the parent's active reservation")
+        with capacity.reserve(time.monotonic() + 2):
+            assert not list(vm_capacity.glob("w-*"))
+
+
+def test_unrelated_fork_does_not_keep_cancelled_head_in_queue(vm_capacity):
+    batch = ReviewBatch()
+    with ExitStack() as children, ExitStack() as active:
+        active.enter_context(capacity.reserve(time.monotonic() + 2))
+
+        def check():
+            if list(vm_capacity.glob("w-*")):
+                # Isolate the waiting ticket. The child inherits no active slot.
+                active.close()
+                children.enter_context(_unrelated_fork())
+                batch.cancel(RuntimeError())
+            batch.check()
+
+        with pytest.raises(CancelledError), capacity.reserve(time.monotonic() + 2, check):
+            pytest.fail("cancelled request admitted")
+        with capacity.reserve(time.monotonic() + 2):
+            assert not list(vm_capacity.glob("w-*"))
+
+
+def test_supervisor_explicit_exec_copy_keeps_slot_until_exit(vm_capacity):
+    with ExitStack() as children:
+        with capacity.reserve(time.monotonic() + 2):
+            child = children.enter_context(subprocess.Popen(
+                [sys.executable, "-I", "-S", "-B", "-c", "import os; os.read(0, 1)"],
+                stdin=subprocess.PIPE, pass_fds=capacity.supervisor_fds(), env={},
+            ))
+        with pytest.raises(TimeoutError), capacity.reserve(time.monotonic() + 0.1):
+            pytest.fail("released the supervisor's lease early")
+    assert child.returncode == 0
+    with capacity.reserve(time.monotonic() + 2):
+        assert not list(vm_capacity.glob("w-*"))
+
+
+@pytest.mark.parametrize("change", ["cpu", "operator", "impossible"])
+def test_limits_are_rechecked_before_promoting_head(vm_capacity, monkeypatch, change):
+    monkeypatch.setattr(capacity, "_resources", lambda: (5, 8192))
+    with ExitStack() as first, ExitStack() as second:
+        for owner in first, second:
+            owner.enter_context(capacity.reserve(time.monotonic() + 2))
+
+        def release_one(_):
+            assert list(vm_capacity.glob("w-*-2"))
+            if len(list(vm_capacity.glob("a-*"))) == 2:
+                if change == "operator":
+                    monkeypatch.setenv(capacity.MAX_GUESTS, "1")
+                elif change == "cpu":
+                    monkeypatch.setattr(capacity, "_resources", lambda: (4, 8192))
+                else:
+                    monkeypatch.setattr(capacity, "_resources", lambda: (5, 4096))
+                second.close()
+            else:
+                first.close()
+
+        monkeypatch.setattr(capacity, "time", SimpleNamespace(monotonic=time.monotonic, sleep=release_one))
+        if change == "impossible":
+            with pytest.raises(SandboxSetupError, match="headroom"), capacity.reserve(time.monotonic() + 2):
+                pytest.fail("insufficient memory")
+        else:
+            with capacity.reserve(time.monotonic() + 2) as admitted:
+                assert admitted.slots == 1
+                assert [p.name for p in vm_capacity.glob("a-*")] == ["a-3-1"]
 
 
 def test_queue_bound_and_gate_contention_obey_deadline(vm_capacity, monkeypatch):

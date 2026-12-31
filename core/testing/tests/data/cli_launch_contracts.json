@@ -526,7 +526,8 @@
     "core/sandbox/tests/pipe_host.py": "b11e01696e4167a02dfe78f1b036da61af62f9614f3e71f8d3f07c2c5aff74fe",
     "core/sandbox/tests/socket_server.py": "ea1f08384fd16cb00f2a05002b4e5a0899ed867359cf10470ee7df20875130d6",
     "core/sandbox/tests/test_agent_vm.py": "a88ec7d7cb03f0fce25bc3a616167a830e7a361d13340aef07e707c9d0b973b5",
-    "core/sandbox/tests/test_agent_vm_native.py": "30c638d6fe97582ece6725c69d1384241b56661613b35692a36b8e9fb45c72e7",
+    "core/sandbox/tests/test_agent_vm_capacity.py": "e620e74604719f6531076e8798ecfcf750de1e5755f8a1f8f6eaf130f0ab6b52",
+    "core/sandbox/tests/test_agent_vm_native.py": "2ff4fba6c095289300acddca460d4f3981c6f0981428cfce72d7a4171e67bcdb",
     "core/sandbox/tests/test_agent_vm_policy.py": "4be7f7cd24e817db40ce252adc8f2416bcfb16015fe3787769bdaea63434e1a1",
     "core/sandbox/tests/test_agent_vm_settlement.py": "723df571e7efeebc36a13d35e8dd705c994ed1dc24989b8a47ec5be5eb0bae33",
     "core/sandbox/tests/test_agent_vm_trust.py": "9d6bf1af6ee9c3b281c09242397bb8641da675902428ec55cf9b02f7e3ad39b5",
@@ -24083,6 +24084,14 @@
       "count": 1,
       "contract": "non-cli-probe",
       "purpose": "Kill an isolated test worker and verify its supervised stand-in releases its lock after forced shutdown."
+    },
+    {
+      "path": "core/sandbox/tests/test_agent_vm_capacity.py",
+      "scope": "test_supervisor_explicit_exec_copy_keeps_slot_until_exit",
+      "signature": "fb26372a418828aaaa750a93ca2fe25a63ce6ed710b712502a694b12f367f70d",
+      "count": 1,
+      "contract": "non-cli-probe",
+      "purpose": "Hold an explicitly passed capacity lease in an inert interpreter until the parent closes a private pipe."
     },
     {
       "path": "core/sandbox/tests/test_agent_vm_native.py",
