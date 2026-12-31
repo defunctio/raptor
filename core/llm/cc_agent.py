@@ -94,9 +94,10 @@ def _guest_models(
     from core.llm.config import CLAUDECODE_SESSION_MODEL
 
     selection = {key: os.environ.get(key, "").strip() for key in _MODEL_VARS}
-    primary = config.model or selection["RAPTOR_CC_MODEL"] or selection["ANTHROPIC_MODEL"]
-    if primary == CLAUDECODE_SESSION_MODEL:
-        primary = selection["ANTHROPIC_MODEL"]
+    primary = config.model or selection["RAPTOR_CC_MODEL"]
+    if not primary or primary == CLAUDECODE_SESSION_MODEL:
+        default = selection["ANTHROPIC_MODEL"]
+        primary = "" if default == CLAUDECODE_SESSION_MODEL else default
     fallback = config.fallback_model or ""
     env = {key: selection[key] for key in _AUX_MODELS if selection[key]}
     if proxy and os.environ.get("CLAUDE_CODE_USE_BEDROCK"):
@@ -115,8 +116,11 @@ def _guest_models(
 
 def _valid_guest_models(models: list[str] | None) -> bool:
     """Scope checks shared by static readiness and the dispatcher grant."""
+    from core.llm.config import CLAUDECODE_SESSION_MODEL
+
     return bool(models) and all(
-        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,255}", name) for name in models
+        name != CLAUDECODE_SESSION_MODEL and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,255}", name)
+        for name in models
     )
 
 
